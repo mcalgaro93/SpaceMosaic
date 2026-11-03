@@ -1,60 +1,32 @@
 # Internal helpers -----------------------------------------------------------
 
-# spatialdataR is only suggested: require it when a function needs it.
-.require_spatialdataR <- function() {
+# spatialdataR is only suggested: require it when a function needs it, and
+# check that `sd`, if given, is a SpatialData object.
+.require_spatialdataR <- function(sd = NULL) {
     if (!requireNamespace("spatialdataR", quietly = TRUE)) {
         msg <- paste("The 'spatialdataR' package is required to use this function.",
                      "Please install it with 'BiocManager::install(\"spatialdataR\")'.")
         cli::cli_abort(c("x" = msg))
     }
-}
-
-# Check that `sd` is a SpatialData object and that the other packages needed
-# to work with it are available.
-.checkSd <- function(sd) {
-    for (pkg in c("sf", "duckspatial")) {
-        if (!requireNamespace(pkg, quietly = TRUE)) {
-            stop("Package '", pkg, "' is required for SpatialData objects. ",
-                 "Please install it.")
-        }
-    }
-    if (!methods::is(sd, "SpatialData")) {
+    if (!is.null(sd) && !methods::is(sd, "SpatialData")) {
         stop("`sd` must be a SpatialData object.")
     }
     invisible(TRUE)
 }
 
-# Resolve `table` (a name or index into `tables(sd)`) to a table name.
-.sdTableName <- function(sd, table) {
+# Extract the table `table` (a name or index into `tables(sd)`).
+# spatialdataR::table() returns NULL when `sd` has no tables, and its errors
+# for an invalid `table` refer to an argument `i`, so both are replaced.
+.sdTable <- function(sd, table) {
     nms <- spatialdataR::tableNames(sd)
     if (length(nms) == 0) {
         stop("`sd` has no tables.")
     }
-    if (!(is.character(table) || is.numeric(table)) || length(table) != 1L ||
-        is.na(table)) {
-        stop("`table` must be a single table name or index.")
-    }
-    if (is.numeric(table)) {
-        if (table < 1 || table > length(nms)) {
-            stop("`table` = ", table, " is out of range; `sd` has ",
-                 length(nms), " table(s).")
-        }
-        table <- nms[table]
-    }
-    if (!table %in% nms) {
-        stop("`table` = '", table, "' not found in tableNames(sd). ",
-             "Available: ", paste(nms, collapse = ", "))
-    }
-    table
-}
-
-# Extract the SingleCellExperiment stored in `tables(sd)[[table]]`.
-.sdTable <- function(sd, table) {
-    sce <- spatialdataR::tables(sd)[[table]]
-    if (!methods::is(sce, "SingleCellExperiment")) {
-        stop("Table '", table, "' must be a SingleCellExperiment object.")
-    }
-    sce
+    tryCatch(spatialdataR::table(sd, table), error = function(e) {
+        stop("`sd` has no table ", if (is.character(table)) sQuote(table, FALSE)
+             else format(table), ". Available: ", paste(nms, collapse = ", "),
+             call. = FALSE)
+    })
 }
 
 # Extract a cells x 2 matrix of spatial coordinates, with rownames matching
@@ -157,15 +129,6 @@
     spatialdataR::regions(y) <- region
     spatialdataR::instances(y) <- ids
     y
-}
-
-# Patch table `patch_table` of `sd`, as created by getPatches.sd().
-.sdPatchTable <- function(sd, patch_table) {
-    if (!patch_table %in% spatialdataR::tableNames(sd)) {
-        stop("`sd` has no table '", patch_table, "'; run getPatches.sd() ",
-             "first or set `patch_table`.")
-    }
-    spatialdataR::tables(sd)[[patch_table]]
 }
 
 # Rebuild the patch table `y` with one row per gene in `genes`, dropping the
@@ -359,9 +322,7 @@
 embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NULL,
                                       name = "Z", table = 1) {
 
-    .require_spatialdataR()
-    .checkSd(sd)
-    table <- .sdTableName(sd, table)
+    .require_spatialdataR(sd)
     sce <- .sdTable(sd, table)
 
     if (!embedding %in% reducedDimNames(sce)) {
@@ -511,9 +472,7 @@ getPatches.sd <- function(sd, X, npatches,
                            table = 1,
                            verbose = TRUE) {
 
-  .require_spatialdataR()
-  .checkSd(sd)
-  table <- .sdTableName(sd, table)
+  .require_spatialdataR(sd)
   sce <- .sdTable(sd, table)
   xy <- .sdCoords(sd, sce)
 
@@ -713,12 +672,12 @@ patchDE.sd <- function(
     verbose = TRUE
 ) {
 
-    .require_spatialdataR()
+    .require_spatialdataR(sd)
     method <- match.arg(method)
 
-    .checkSd(sd)
-    table <- .sdTableName(sd, table)
     sce <- .sdTable(sd, table)
+    # Stored in the metadata, so keep the name rather than an index.
+    if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
 
     if (missing(predictor_cols) ||
         is.null(predictor_cols) ||
@@ -760,7 +719,7 @@ patchDE.sd <- function(
         stop("`tot` must be supplied when `pearson = TRUE`.")
     }
 
-    patch_sce <- .sdPatchTable(sd, patch_table)
+    patch_sce <- .sdTable(sd, patch_table)
 
     # Expression matrix: genes x cells -> cells x genes
     y <- t(SummarizedExperiment::assay(sce, assay))
@@ -916,9 +875,8 @@ patchMetaAnalysis.sd <- function(
     patch_table = "patches"
 ) {
 
-    .require_spatialdataR()
-    .checkSd(sd)
-    patch_sce <- .sdPatchTable(sd, patch_table)
+    .require_spatialdataR(sd)
+    patch_sce <- .sdTable(sd, patch_table)
     de_info <- S4Vectors::metadata(patch_sce)$SpaceMosaic$patchDE
     if (is.null(de_info)) {
         stop("No patchDE.sd() results found in tables(sd)[[patch_table]]; ",
@@ -927,7 +885,6 @@ patchMetaAnalysis.sd <- function(
     if (is.null(table)) {
         table <- de_info$table
     }
-    table <- .sdTableName(sd, table)
     sce <- .sdTable(sd, table)
 
     if (!patch_column %in%
@@ -1094,10 +1051,10 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
                          table = 1,
                          patch_table = "patches") {
 
-    .require_spatialdataR()
-    .checkSd(sd)
-    table <- .sdTableName(sd, table)
+    .require_spatialdataR(sd)
     sce <- .sdTable(sd, table)
+    # Stored in the metadata, so keep the name rather than an index.
+    if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
     alternative <- match.arg(alternative)
     adjustment_scope <- match.arg(adjustment_scope)
 
@@ -1115,7 +1072,7 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
                    patch_column, paste(colnames(colData(sce)), collapse = ", ")))
     }
 
-    patch_sce <- .sdPatchTable(sd, patch_table)
+    patch_sce <- .sdTable(sd, patch_table)
 
     res <- moranTest(residuals = t(assay(sce, assay_name)),
                      xy = .sdCoords(sd, sce),

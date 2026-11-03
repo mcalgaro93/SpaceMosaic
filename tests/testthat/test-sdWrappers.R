@@ -643,10 +643,10 @@ test_that(".sd wrappers give informative errors on invalid input", {
                "must be a SpatialData object")
   expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
                              table = "nope"),
-               "not found in tableNames")
+               "has no table .nope.")
   expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
                              table = 5),
-               "out of range")
+               "has no table 5")
   expect_error(getPatches.sd(sd, X = "nope", npatches = 4),
                "not columns of colData")
   expect_error(embedCellNeighborhoods.sd(sd, embedding = "nope"),
