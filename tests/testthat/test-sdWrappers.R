@@ -643,10 +643,10 @@ test_that(".sd wrappers give informative errors on invalid input", {
                "must be a SpatialData object")
   expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
                              table = "nope"),
-               "has no table .nope.")
+               "invalid .i.")
   expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
                              table = 5),
-               "has no table 5")
+               "invalid .i.")
   expect_error(getPatches.sd(sd, X = "nope", npatches = 4),
                "not columns of colData")
   expect_error(embedCellNeighborhoods.sd(sd, embedding = "nope"),
@@ -657,10 +657,93 @@ test_that(".sd wrappers give informative errors on invalid input", {
   sd_no_patch_table <- spe_to_spatialdata(with_patch(rep("1", ncol(spe)))$spe)
   expect_error(patchDE.sd(sd_no_patch_table,
                           predictor_cols = "distance_to_fibroblast"),
-               "has no table 'patches'")
+               "invalid .i.")
   expect_error(patchMetaAnalysis.sd(list(de = list())),
                "must be a SpatialData object")
   expect_error(patchMetaAnalysis.sd(with_patch(rep("1", ncol(spe)))$sd),
                "run patchDE.sd\\(\\) first")
   expect_error(moranTest.sd(sd), "not found in assay names")
+})
+
+test_that(".sd wrappers take coordinates from a labels element", {
+  # The table of spatialdataR's blobs example annotates a labels element.
+  blobs <- suppressMessages(spatialdataR::readSpatialData(
+    system.file("extdata", "blobs.zarr", package = "spatialdataR")))
+  tab <- sd_table(blobs)
+  expect_true(spatialdataR::region(tab) %in% spatialdataR::labelNames(blobs))
+
+  xy <- SpaceMosaic:::.sdCoords(blobs, tab)
+  ct <- spatialdataR::centroids(
+    spatialdataR::labels(blobs)[[spatialdataR::region(tab)]], as = "matrix")
+  idx <- match(spatialdataR::instances(tab), ct[, "i"])
+  expect_equal(unname(xy), unname(ct[idx, c("x", "y")]))
+  expect_identical(rownames(xy), colnames(tab))
+
+  SummarizedExperiment::colData(tab)$g <- xy[, 1]
+  blobs <- spatialdataR::`table<-`(blobs, i = 1, value = tab)
+  result <- suppressWarnings(getPatches.sd(blobs, X = "g", npatches = 2,
+                                           verbose = FALSE))
+  expect_false(anyNA(sd_table(result)$patch))
+})
+
+test_that(".sdCoords requires fully annotated tables", {
+  tab <- sd_table(sd)
+  coords <- function(tab, sd_use = sd) SpaceMosaic:::.sdCoords(sd_use, tab)
+
+  several <- tab
+  spatialdataR::regions(several) <- rep(c("shape1", "other"),
+                                        length.out = ncol(tab))
+  expect_error(coords(several), "annotates several elements")
+  unknown <- tab
+  spatialdataR::regions(unknown) <- "nope"
+  expect_error(coords(unknown), "not a shapes or labels element")
+  no_region <- tab
+  spatialdataR::regions(no_region) <- NULL
+  expect_error(coords(no_region), "has no region")
+
+  no_key <- tab
+  attrs <- SingleCellExperiment::int_metadata(no_key)$spatialdata_attrs
+  attrs$instance_key <- NULL
+  SingleCellExperiment::int_metadata(no_key)$spatialdata_attrs <- attrs
+  expect_error(coords(no_key), "no instance key")
+  dup_ids <- tab
+  spatialdataR::instances(dup_ids) <- rep(1L, ncol(tab))
+  expect_error(coords(dup_ids), "must be present, non-missing and unique")
+  bad_ids <- tab
+  spatialdataR::instances(bad_ids) <- seq_len(ncol(tab)) + 1e6
+  expect_error(coords(bad_ids), "have no matching geometry")
+
+  sd_no_ids <- spatialdataR::`shape<-`(
+    sd, "shape1",
+    value = SpaceMosaic:::.sdShape(sf::st_as_sf(
+      data.frame(x = seq_len(ncol(tab)), y = 0), coords = c("x", "y"))))
+  expect_error(coords(tab, sd_no_ids), "has no instance ID column")
+})
+
+test_that(".sd wrappers detect geometries dropped by spatialdataR", {
+  # A shapes element holding its instance IDs in a column, as Python
+  # spatialdata writes them, but without declaring an instance key: when the
+  # table is attached, spatialdataR matches it by row position and drops the
+  # geometries whose position is not an instance ID.
+  n <- 20
+  ids <- seq(10L, by = 10L, length.out = n)
+  pts <- sf::st_as_sf(data.frame(x = seq_len(n), y = 0, cell_id = ids),
+                      coords = c("x", "y"))
+  tab <- SingleCellExperiment::SingleCellExperiment(
+    assays = list(counts = matrix(1, 2, n, dimnames = list(
+      c("g1", "g2"), paste0("c", ids)))),
+    colData = S4Vectors::DataFrame(x = seq_len(n), patch = rep(1:2, n / 2),
+                                   row.names = paste0("c", ids))
+  )
+  tab <- SpaceMosaic:::.sdAnnotate(tab, "cells", "cell_id", ids)
+  broken <- spatialdataR::SpatialData(
+    shapes = list(cells = SpaceMosaic:::.sdShape(pts)),
+    tables = list(table = tab)
+  )
+  expect_lt(nrow(spatialdataR::shapes(broken)$cells), n)
+
+  expect_error(SpaceMosaic:::.sdCoords(broken, sd_table(broken)),
+               "does not declare an instance key")
+  expect_error(patchDE.sd(broken, predictor_cols = "x"),
+               "does not declare an instance key")
 })

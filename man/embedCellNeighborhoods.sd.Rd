@@ -46,11 +46,12 @@ in \code{tables(sd)[[table]]} and the spatial coordinates of the cells, then sto
 the result as a new reduced dimension of \code{tables(sd)[[table]]}.
 }
 \details{
-Spatial coordinates are taken from the shapes element annotated by the
-table (its \code{region}), falling back to \code{shapes(sd)[[1]]} when
-the table has no region. Cells are matched to geometries by instance ID
-when the table has an instance key, and by position otherwise. Non-point
-geometries are reduced to their centroids.
+Spatial coordinates are taken from the shapes or labels element annotated
+by the table (its \code{region}). Cells are matched to geometries or
+label IDs by instance ID, so the table must have a region, an instance key
+and an instance ID for every cell, and a shapes element must have a column
+holding those IDs. Non-point geometries and labels are reduced to their
+centroids.
 }
 \examples{
 \dontshow{if (requireNamespace("spatialdataR", quietly = TRUE)) withAutoprint(\{ # examplesIf}

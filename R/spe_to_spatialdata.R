@@ -77,7 +77,7 @@ spe_to_spatialdata <- function(spe,
   # reset them so table column i is matched to the geometry of cell i.
   sce <- spatialdataR::tables(sd)[[table_name]]
   spatialdataR::instances(sce) <- seq_len(ncol(sce))
-  sd <- .sdSetTable(sd, sce, table_name)
+  sd <- spatialdataR::`table<-`(sd, i = table_name, value = sce)
 
   sd
 }

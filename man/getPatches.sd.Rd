@@ -37,8 +37,8 @@ getPatches.sd(
 \arguments{
 \item{sd}{A \code{SpatialData} object. \code{tables(sd)[[table]]} must be a
 \code{SingleCellExperiment} with \code{colnames} (cell identifiers) and the columns
-named in \code{X} present in its \code{colData}, and annotate a shapes element
-holding the cell geometries.}
+named in \code{X} present in its \code{colData}, and annotate a shapes or labels
+element holding the cell geometries or segmentation.}
 
 \item{X}{Design variables for each spatial unit. A character vector of
 column names in \code{colData(tables(sd)[[table]])}. Each column is scaled to unit SD by
@@ -182,8 +182,8 @@ column per patch. Subsetting that table to some patches therefore also
 drops the polygons of the other patches from \code{sd}.
 }
 \details{
-Spatial coordinates are taken from the shapes element annotated by the
-table (see \code{\link[=embedCellNeighborhoods.sd]{embedCellNeighborhoods.sd()}} for details), design variables from \code{colData(tables(sd)[[table]])}, and (optionally) context
+Spatial coordinates are taken from the shapes or labels element annotated
+by the table (see \code{\link[=embedCellNeighborhoods.sd]{embedCellNeighborhoods.sd()}} for details), design variables from \code{colData(tables(sd)[[table]])}, and (optionally) context
 embeddings from \code{reducedDims(tables(sd)[[table]])}.
 }
 \examples{

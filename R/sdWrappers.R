@@ -1,90 +1,96 @@
 # Internal helpers -----------------------------------------------------------
 
 # spatialdataR is only suggested: require it when a function needs it, and
-# check that `sd`, if given, is a SpatialData object.
+# check that `sd`, if given, is a SpatialData object with tables.
+# spatialdataR::table() returns NULL rather than failing when `sd` has none.
 .require_spatialdataR <- function(sd = NULL) {
     if (!requireNamespace("spatialdataR", quietly = TRUE)) {
         msg <- paste("The 'spatialdataR' package is required to use this function.",
                      "Please install it with 'BiocManager::install(\"spatialdataR\")'.")
         cli::cli_abort(c("x" = msg))
     }
-    if (!is.null(sd) && !methods::is(sd, "SpatialData")) {
-        stop("`sd` must be a SpatialData object.")
+    if (!is.null(sd)) {
+        if (!methods::is(sd, "SpatialData")) {
+            stop("`sd` must be a SpatialData object.")
+        }
+        if (length(spatialdataR::tables(sd)) == 0) {
+            stop("`sd` has no tables.")
+        }
     }
     invisible(TRUE)
 }
 
-# Extract the table `table` (a name or index into `tables(sd)`).
-# spatialdataR::table() returns NULL when `sd` has no tables, and its errors
-# for an invalid `table` refer to an argument `i`, so both are replaced.
-.sdTable <- function(sd, table) {
-    nms <- spatialdataR::tableNames(sd)
-    if (length(nms) == 0) {
-        stop("`sd` has no tables.")
-    }
-    tryCatch(spatialdataR::table(sd, table), error = function(e) {
-        stop("`sd` has no table ", if (is.character(table)) sQuote(table, FALSE)
-             else format(table), ". Available: ", paste(nms, collapse = ", "),
-             call. = FALSE)
-    })
-}
-
 # Extract a cells x 2 matrix of spatial coordinates, with rownames matching
-# `colnames(sce)`. Coordinates come from the shapes element annotated by
-# `sce` (its `region`), or from `shapes(sd)[[1]]` if `sce` has no region.
-# Cells are matched to geometries by instance ID when `sce` has an instance
-# key, and by position otherwise. Non-point geometries (e.g. cell polygons)
-# are reduced to their centroids.
+# `colnames(sce)`, from the shapes or labels element annotated by `sce` (its
+# `region`). Cells are matched to geometries (or label IDs) by instance ID,
+# so `sce` must be fully annotated: matching by position is unreliable
+# because DuckDB does not preserve the row order of shapes. Non-point
+# geometries (e.g. cell polygons) and labels are reduced to their centroids.
 .sdCoords <- function(sd, sce) {
-    if (length(spatialdataR::shapes(sd)) == 0) {
-        stop("`shapes(sd)` is empty; cannot extract spatial coordinates.")
-    }
+    label_names <- spatialdataR::labelNames(sd)
     region <- unique(spatialdataR::region(sce))
     if (is.null(region)) {
-        region <- spatialdataR::shapeNames(sd)[1]
+        stop("The table does not annotate a shapes or labels element (it has ",
+             "no region).")
     } else if (length(region) != 1L) {
         stop("The table annotates several elements (",
              paste(region, collapse = ", "), "); only tables annotating a ",
-             "single shapes element are supported.")
-    } else if (!region %in% spatialdataR::shapeNames(sd)) {
-        stop("The table annotates '", region, "', which is not a shapes ",
-             "element of `sd`.")
+             "single shapes or labels element are supported.")
+    } else if (!region %in% c(spatialdataR::shapeNames(sd), label_names)) {
+        stop("The table annotates '", region, "', which is not a shapes or ",
+             "labels element of `sd`.")
     }
-    shape <- spatialdataR::shapes(sd)[[region]]
+    ik <- spatialdataR::meta(sce)$instance_key
+    if (is.null(ik)) {
+        stop("The table has no instance key, so its cells cannot be matched ",
+             "to the geometries of '", region, "'.")
+    }
+    ids <- spatialdataR::instances(sce)
+    if (length(ids) != ncol(sce) || anyNA(ids) || anyDuplicated(ids)) {
+        stop("The instance IDs of the table (column '", ik, "') must be ",
+             "present, non-missing and unique for every cell.")
+    }
 
-    # The shapes are a lazy DuckDB table whose row order is not stable across
-    # queries, so instance IDs are read from the same collected sf object as
-    # the geometries.
-    geom <- spatialdataR::data(shape) |>
-        sf::st_as_sf()
-    ik <- tryCatch(spatialdataR::instance_key(sce), error = function(e) NULL)
-    shape_ids <- if (!is.null(ik) && ik %in% names(geom)) geom[[ik]] else NULL
-    if (!all(sf::st_geometry_type(geom) == "POINT")) {
-        geom <- sf::st_centroid(sf::st_geometry(geom))
+    if (region %in% label_names) {
+        # One centroid per label ID (the instance IDs).
+        xy <- spatialdataR::centroids(spatialdataR::labels(sd)[[region]],
+                                      as = "matrix")
+        element_ids <- xy[, "i"]
+        xy <- xy[, c("x", "y"), drop = FALSE]
+        colnames(xy) <- c("X", "Y")
+    } else {
+        geom <- sf::st_as_sf(spatialdataR::data(spatialdataR::shapes(sd)[[region]]))
+        if (!ik %in% names(geom)) {
+            stop("Shapes element '", region, "' has no instance ID column '",
+                 ik, "' to match the cells of the table against.")
+        }
+        element_ids <- geom[[ik]]
     }
-    xy <- sf::st_coordinates(geom)[, c("X", "Y"), drop = FALSE]
 
-    if (!is.null(ik)) {
-        if (is.null(shape_ids)) {
-            shape_ids <- seq_len(nrow(xy))
-        }
-        idx <- match(spatialdataR::instances(sce), shape_ids)
-        if (anyNA(idx)) {
-            stop(sum(is.na(idx)), " cell(s) in the table have no matching ",
-                 "geometry in shapes element '", region, "'.")
-        }
-        xy <- xy[idx, , drop = FALSE]
-    } else if (nrow(xy) != ncol(sce)) {
-        stop("Shapes element '", region, "' has ", nrow(xy), " geometries ",
-             "but the table has ", ncol(sce), " cells.")
+    idx <- match(ids, element_ids)
+    if (anyNA(idx)) {
+        # spatialdataR matches tables to a shapes element without a declared
+        # instance key by row position whenever it reads or stores a table,
+        # dropping the geometries whose position is not an instance ID.
+        undeclared <- !region %in% label_names && is.null(
+            spatialdataR::meta(spatialdataR::shapes(sd)[[region]])$instance_key)
+        stop(sum(is.na(idx)), " cell(s) in the table have no matching ",
+             "geometry or label in element '", region, "'.",
+             if (undeclared) paste0(
+                 " Shapes element '", region, "' does not declare an ",
+                 "instance key, so spatialdataR may have dropped these ",
+                 "geometries when reading or storing a table (a known ",
+                 "spatialdataR bug)."))
     }
+    if (!region %in% label_names) {
+        if (!all(sf::st_geometry_type(geom) == "POINT")) {
+            geom <- sf::st_centroid(sf::st_geometry(geom))
+        }
+        xy <- sf::st_coordinates(geom)[, c("X", "Y"), drop = FALSE]
+    }
+    xy <- xy[idx, , drop = FALSE]
     rownames(xy) <- colnames(sce)
     xy
-}
-
-# Store `sce` back as `tables(sd)[[table]]`.
-.sdSetTable <- function(sd, sce, table) {
-    spatialdataR::`table<-`(sd, i = table, value = sce)
 }
 
 # Wrap an sf object as a SpatialDataShape. spatialdataR::SpatialDataShape()
@@ -150,19 +156,17 @@
                 spatialdataR::instances(y))
 }
 
-# Remove the assays of `y` whose names start with `prefix`.
-.dropAssays <- function(y, prefix) {
-    keep <- !startsWith(as.character(SummarizedExperiment::assayNames(y)),
-                        prefix)
-    SummarizedExperiment::assays(y) <- SummarizedExperiment::assays(y)[keep]
-    y
-}
-
 # Store the genes x patches matrices in `mats` as assays of the patch table
 # `y`, matched to its rows and columns by name. Entries of `y` without a
 # match are NA; genes and patches of `mats` missing from `y` are dropped
-# with a warning.
-.patchTableAssays <- function(y, mats) {
+# with a warning. Existing assays whose names start with `drop_prefix` are
+# removed first.
+.patchTableAssays <- function(y, mats, drop_prefix = NULL) {
+    if (!is.null(drop_prefix)) {
+        keep <- !startsWith(as.character(SummarizedExperiment::assayNames(y)),
+                            drop_prefix)
+        SummarizedExperiment::assays(y) <- SummarizedExperiment::assays(y)[keep]
+    }
     dropped_genes <- unique(unlist(lapply(mats, function(m)
         setdiff(rownames(m), rownames(y)))))
     dropped_patches <- unique(unlist(lapply(mats, function(m)
@@ -193,7 +197,13 @@
 
 # Store the convex hulls of the patches in `patch` (cells with coordinates
 # `xy`) as the shapes element `patch_shape` of `sd`, and a patch table
-# annotating them (see .patchTable()) as the table `patch_table`.
+# annotating them as the table `patch_table`. The patch table is a
+# SingleCellExperiment with one column per patch and no rows; patches are in
+# numeric order when all IDs are numbers and in lexical order otherwise, as
+# in getPatchDiagnostics(). Patch diagnostics go to its colData, the
+# connectivity curve (patches x k) and the per-iteration sum of squares
+# (patches x iterations) to its reducedDims, and the assignment summary to
+# its metadata. Any of `diagnostics` and `ss_log` may be NULL.
 .sdAddPatchTable <- function(sd, xy, patch, patch_shape, patch_table,
                              diagnostics = NULL, ss_log = NULL) {
     polys <- getPatchPolys(xy = xy, patch = patch)
@@ -206,32 +216,16 @@
         sd, patch_shape,
         value = .sdShape(.patchPolysToSf(polys), instance_key = "patch")
     )
-    patch_ids <- .sortedPatchIds(patch)
-    patch_sce <- .patchTable(patch_ids, diagnostics = diagnostics,
-                             ss_log = ss_log)
-    patch_sce <- .sdAnnotate(patch_sce, patch_shape, "patch", patch_ids)
-    .sdSetTable(sd, patch_sce, patch_table)
-}
 
-# Unique non-missing patch IDs, in numeric order when all are numbers and in
-# lexical order otherwise, as in getPatchDiagnostics().
-.sortedPatchIds <- function(patch) {
     patch <- as.character(patch)
     patch_ids <- unique(patch[!is.na(patch)])
     numeric_patch_ids <- suppressWarnings(as.numeric(patch_ids))
-    if (all(is.finite(numeric_patch_ids))) {
+    patch_ids <- if (all(is.finite(numeric_patch_ids))) {
         patch_ids[order(numeric_patch_ids)]
     } else {
         sort(patch_ids)
     }
-}
 
-# Build the patch table: a SingleCellExperiment with one column per patch in
-# `patch_ids` and no rows. Patch diagnostics go to its colData, the
-# connectivity curve (patches x k) and the per-iteration sum of squares
-# (patches x iterations) to its reducedDims, and the assignment summary to
-# its metadata. Any of `diagnostics` and `ss_log` may be NULL.
-.patchTable <- function(patch_ids, diagnostics = NULL, ss_log = NULL) {
     y <- SingleCellExperiment::SingleCellExperiment(
         colData = S4Vectors::DataFrame(row.names = patch_ids)
     )
@@ -256,7 +250,8 @@
         SingleCellExperiment::reducedDim(y, "ss_log") <-
             ss_log[patch_ids, , drop = FALSE]
     }
-    y
+    y <- .sdAnnotate(y, patch_shape, "patch", patch_ids)
+    spatialdataR::`table<-`(sd, i = patch_table, value = y)
 }
 
 # Convert the vertex data frame returned by getPatchPolys() (columns `x`, `y`,
@@ -282,11 +277,12 @@
 #' in \code{tables(sd)[[table]]} and the spatial coordinates of the cells, then storing
 #' the result as a new reduced dimension of \code{tables(sd)[[table]]}.
 #'
-#' Spatial coordinates are taken from the shapes element annotated by the
-#' table (its \code{region}), falling back to \code{shapes(sd)[[1]]} when
-#' the table has no region. Cells are matched to geometries by instance ID
-#' when the table has an instance key, and by position otherwise. Non-point
-#' geometries are reduced to their centroids.
+#' Spatial coordinates are taken from the shapes or labels element annotated
+#' by the table (its \code{region}). Cells are matched to geometries or
+#' label IDs by instance ID, so the table must have a region, an instance key
+#' and an instance ID for every cell, and a shapes element must have a column
+#' holding those IDs. Non-point geometries and labels are reduced to their
+#' centroids.
 #'
 #' @param sd A SpatialData object whose \code{tables(sd)[[table]]} is a
 #'   SingleCellExperiment.
@@ -323,7 +319,7 @@ embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NUL
                                       name = "Z", table = 1) {
 
     .require_spatialdataR(sd)
-    sce <- .sdTable(sd, table)
+    sce <- spatialdataR::table(sd, table)
 
     if (!embedding %in% reducedDimNames(sce)) {
       stop("`embedding` = '", embedding, "' not found in reducedDimNames(tables(sd)[[table]]). ",
@@ -342,7 +338,7 @@ embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NUL
 
     embedding_mat <- SingleCellExperiment::reducedDim(sce, embedding)
     SingleCellExperiment::reducedDim(sce, name) <- embedCellNeighborhoods(embedding_mat, .sdCoords(sd, sce), ks, tissue = tissue_ids)
-    return(.sdSetTable(sd, sce, table))
+    return(spatialdataR::`table<-`(sd, i = table, value = sce))
 }
 
 
@@ -358,14 +354,14 @@ embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NUL
 #' column per patch. Subsetting that table to some patches therefore also
 #' drops the polygons of the other patches from `sd`.
 #'
-#' Spatial coordinates are taken from the shapes element annotated by the
-#' table (see [embedCellNeighborhoods.sd()] for details), design variables from `colData(tables(sd)[[table]])`, and (optionally) context
+#' Spatial coordinates are taken from the shapes or labels element annotated
+#' by the table (see [embedCellNeighborhoods.sd()] for details), design variables from `colData(tables(sd)[[table]])`, and (optionally) context
 #' embeddings from `reducedDims(tables(sd)[[table]])`.
 #'
 #' @param sd A `SpatialData` object. `tables(sd)[[table]]` must be a
 #'   `SingleCellExperiment` with `colnames` (cell identifiers) and the columns
-#'   named in `X` present in its `colData`, and annotate a shapes element
-#'   holding the cell geometries.
+#'   named in `X` present in its `colData`, and annotate a shapes or labels
+#'   element holding the cell geometries or segmentation.
 #' @param X Design variables for each spatial unit. A character vector of
 #'   column names in `colData(tables(sd)[[table]])`. Each column is scaled to unit SD by
 #'   `getPatches()`.
@@ -473,7 +469,7 @@ getPatches.sd <- function(sd, X, npatches,
                            verbose = TRUE) {
 
   .require_spatialdataR(sd)
-  sce <- .sdTable(sd, table)
+  sce <- spatialdataR::table(sd, table)
   xy <- .sdCoords(sd, sce)
 
   if (missing(X) || is.null(X) || length(X) == 0) {
@@ -540,7 +536,7 @@ getPatches.sd <- function(sd, X, npatches,
     }
 
     SummarizedExperiment::colData(sce)[[patch_column]] <- patch_vec
-    sd <- .sdSetTable(sd, sce, table)
+    sd <- spatialdataR::`table<-`(sd, i = table, value = sce)
 
     diagnostics <- NULL
     if (patch_diagnostics) {
@@ -675,9 +671,15 @@ patchDE.sd <- function(
     .require_spatialdataR(sd)
     method <- match.arg(method)
 
-    sce <- .sdTable(sd, table)
+    sce <- spatialdataR::table(sd, table)
     # Stored in the metadata, so keep the name rather than an index.
     if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
+    # Storing the table below can make spatialdataR drop more geometries
+    # from a shapes element it has already partly dropped (see .sdCoords()),
+    # so first check that every cell has a geometry.
+    if (any(spatialdataR::region(sce) %in% spatialdataR::shapeNames(sd))) {
+        .sdCoords(sd, sce)
+    }
 
     if (missing(predictor_cols) ||
         is.null(predictor_cols) ||
@@ -719,7 +721,7 @@ patchDE.sd <- function(
         stop("`tot` must be supplied when `pearson = TRUE`.")
     }
 
-    patch_sce <- .sdTable(sd, patch_table)
+    patch_sce <- spatialdataR::table(sd, patch_table)
 
     # Expression matrix: genes x cells -> cells x genes
     y <- t(SummarizedExperiment::assay(sce, assay))
@@ -757,7 +759,7 @@ patchDE.sd <- function(
     # patchDE() wraps its output when residuals are requested
     if (return_residuals) {
         SummarizedExperiment::assay(sce, residual_assay) <- t(de_res$residuals)
-        sd <- .sdSetTable(sd, sce, table)
+        sd <- spatialdataR::`table<-`(sd, i = table, value = sce)
         de_res <- de_res$de
     }
 
@@ -786,7 +788,7 @@ patchDE.sd <- function(
         predictors = predictors,
         patches = colnames(ests)
     )
-    .sdSetTable(sd, patch_sce, patch_table)
+    spatialdataR::`table<-`(sd, i = patch_table, value = patch_sce)
 }
 
 #' Meta-analyse patch-level differential expression across an embedding
@@ -876,7 +878,7 @@ patchMetaAnalysis.sd <- function(
 ) {
 
     .require_spatialdataR(sd)
-    patch_sce <- .sdTable(sd, patch_table)
+    patch_sce <- spatialdataR::table(sd, patch_table)
     de_info <- S4Vectors::metadata(patch_sce)$SpaceMosaic$patchDE
     if (is.null(de_info)) {
         stop("No patchDE.sd() results found in tables(sd)[[patch_table]]; ",
@@ -885,7 +887,7 @@ patchMetaAnalysis.sd <- function(
     if (is.null(table)) {
         table <- de_info$table
     }
-    sce <- .sdTable(sd, table)
+    sce <- spatialdataR::table(sd, table)
 
     if (!patch_column %in%
         colnames(SummarizedExperiment::colData(sce))) {
@@ -945,7 +947,7 @@ patchMetaAnalysis.sd <- function(
                 de_res_meta[[predictor]][[stat]]
         }
     }
-    patch_sce <- .patchTableAssays(.dropAssays(patch_sce, "meta_"), mats)
+    patch_sce <- .patchTableAssays(patch_sce, mats, drop_prefix = "meta_")
 
     W_full <- matrix(NA_real_, ncol(patch_sce), ncol(W),
                      dimnames = list(colnames(patch_sce), colnames(W)))
@@ -983,14 +985,14 @@ patchMetaAnalysis.sd <- function(
     S4Vectors::metadata(patch_sce)$SpaceMosaic$subgroups_summary <-
         subgroups_summary
 
-    .sdSetTable(sd, patch_sce, patch_table)
+    spatialdataR::`table<-`(sd, i = patch_table, value = patch_sce)
 }
 
 #' Moran's I test on a SpatialData object
 #'
 #' moranTest() method for \code{SpatialData} objects. Extracts residuals from
 #' the specified assay of \code{tables(sd)[[table]]} and spatial coordinates from
-#' the shapes element it annotates, dispatches to \code{moranTest}, and stores
+#' the shapes or labels element it annotates, dispatches to \code{moranTest}, and stores
 #' the results in the patch table created by \code{getPatches.sd()}.
 #'
 #' @param sd A \code{SpatialData} object.
@@ -1052,7 +1054,7 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
                          patch_table = "patches") {
 
     .require_spatialdataR(sd)
-    sce <- .sdTable(sd, table)
+    sce <- spatialdataR::table(sd, table)
     # Stored in the metadata, so keep the name rather than an index.
     if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
     alternative <- match.arg(alternative)
@@ -1072,7 +1074,7 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
                    patch_column, paste(colnames(colData(sce)), collapse = ", ")))
     }
 
-    patch_sce <- .sdTable(sd, patch_table)
+    patch_sce <- spatialdataR::table(sd, patch_table)
 
     res <- moranTest(residuals = t(assay(sce, assay_name)),
                      xy = .sdCoords(sd, sce),
@@ -1099,7 +1101,7 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
         m[idx] <- res[[stat]]
         mats[[paste0("moran_", stat)]] <- m
     }
-    patch_sce <- .patchTableAssays(.dropAssays(patch_sce, "moran_"), mats)
+    patch_sce <- .patchTableAssays(patch_sce, mats, drop_prefix = "moran_")
 
     # Per-patch values
     first <- res[!duplicated(res$patch), , drop = FALSE]
@@ -1116,6 +1118,6 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
         p_adjust_method = p_adjust_method,
         adjustment_scope = adjustment_scope
     )
-    .sdSetTable(sd, patch_sce, patch_table)
+    spatialdataR::`table<-`(sd, i = patch_table, value = patch_sce)
 }
 

@@ -72,7 +72,7 @@ it is given one row per tested gene.
 \description{
 moranTest() method for \code{SpatialData} objects. Extracts residuals from
 the specified assay of \code{tables(sd)[[table]]} and spatial coordinates from
-the shapes element it annotates, dispatches to \code{moranTest}, and stores
+the shapes or labels element it annotates, dispatches to \code{moranTest}, and stores
 the results in the patch table created by \code{getPatches.sd()}.
 }
 \examples{
