@@ -195,65 +195,6 @@
     y
 }
 
-# Store the convex hulls of the patches in `patch` (cells with coordinates
-# `xy`) as the shapes element `patch_shape` of `sd`, and a patch table
-# annotating them as the table `patch_table`. The patch table is a
-# SingleCellExperiment with one column per patch and no rows; patches are in
-# numeric order when all IDs are numbers and in lexical order otherwise, as
-# in getPatchDiagnostics(). Patch diagnostics go to its colData, the
-# connectivity curve (patches x k) and the per-iteration sum of squares
-# (patches x iterations) to its reducedDims, and the assignment summary to
-# its metadata. Any of `diagnostics` and `ss_log` may be NULL.
-.sdAddPatchTable <- function(sd, xy, patch, patch_shape, patch_table,
-                             diagnostics = NULL, ss_log = NULL) {
-    polys <- getPatchPolys(xy = xy, patch = patch)
-    if (nrow(polys) == 0) {
-        warning("No patch has three or more cells, so no patch polygons ",
-                "or patch table were stored.")
-        return(sd)
-    }
-    sd <- spatialdataR::`shape<-`(
-        sd, patch_shape,
-        value = .sdShape(.patchPolysToSf(polys), instance_key = "patch")
-    )
-
-    patch <- as.character(patch)
-    patch_ids <- unique(patch[!is.na(patch)])
-    numeric_patch_ids <- suppressWarnings(as.numeric(patch_ids))
-    patch_ids <- if (all(is.finite(numeric_patch_ids))) {
-        patch_ids[order(numeric_patch_ids)]
-    } else {
-        sort(patch_ids)
-    }
-
-    y <- SingleCellExperiment::SingleCellExperiment(
-        colData = S4Vectors::DataFrame(row.names = patch_ids)
-    )
-    if (!is.null(diagnostics)) {
-        pd <- diagnostics$patch_diagnostics
-        SummarizedExperiment::colData(y) <- S4Vectors::DataFrame(
-            pd[match(patch_ids, pd$patch), setdiff(names(pd), "patch"),
-               drop = FALSE],
-            row.names = patch_ids, check.names = FALSE
-        )
-        cc <- diagnostics$connectivity_curve
-        ks <- sort(unique(cc$k))
-        curve <- matrix(NA_real_, nrow = length(patch_ids), ncol = length(ks),
-                        dimnames = list(patch_ids, paste0("k", ks)))
-        curve[cbind(match(cc$patch, patch_ids), match(cc$k, ks))] <-
-            cc$component_fraction
-        SingleCellExperiment::reducedDim(y, "connectivity_curve") <- curve
-        S4Vectors::metadata(y)$SpaceMosaic$assignment_summary <-
-            diagnostics$assignment_summary
-    }
-    if (!is.null(ss_log)) {
-        SingleCellExperiment::reducedDim(y, "ss_log") <-
-            ss_log[patch_ids, , drop = FALSE]
-    }
-    y <- .sdAnnotate(y, patch_shape, "patch", patch_ids)
-    spatialdataR::`table<-`(sd, i = patch_table, value = y)
-}
-
 # Convert the vertex data frame returned by getPatchPolys() (columns `x`, `y`,
 # `patch` and optional per-patch annotations) to an sf object with one
 # polygon per patch and the annotations as attributes.
@@ -338,7 +279,8 @@ embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NUL
 
     embedding_mat <- SingleCellExperiment::reducedDim(sce, embedding)
     SingleCellExperiment::reducedDim(sce, name) <- embedCellNeighborhoods(embedding_mat, .sdCoords(sd, sce), ks, tissue = tissue_ids)
-    return(spatialdataR::`table<-`(sd, i = table, value = sce))
+    spatialdataR::table(sd, table) <- sce
+    return(sd)
 }
 
 
@@ -468,93 +410,121 @@ getPatches.sd <- function(sd, X, npatches,
                            table = 1,
                            verbose = TRUE) {
 
-  .require_spatialdataR(sd)
-  sce <- spatialdataR::table(sd, table)
-  xy <- .sdCoords(sd, sce)
+    .require_spatialdataR(sd)
+    sce <- spatialdataR::table(sd, table)
+    xy <- .sdCoords(sd, sce)
 
-  if (missing(X) || is.null(X) || length(X) == 0) {
-    stop("`X` must be a non-empty character vector of colData names.")
-  }
+    if (length(X) == 0) {
+        stop("`X` must be a non-empty character vector of colData names.")
+    }
 
-  missing_cols <- setdiff(X, colnames(SummarizedExperiment::colData(sce)))
+    missing_cols <- setdiff(X, colnames(SummarizedExperiment::colData(sce)))
     if (length(missing_cols) > 0) {
-      stop("The following `X` are not columns of colData(tables(sd)[[table]]): ",
-           paste(missing_cols, collapse = ", "))
+        stop("The following `X` are not columns of colData(tables(sd)[[table]]): ",
+             paste(missing_cols, collapse = ", "))
     }
 
-  X_mat <- as.matrix(SummarizedExperiment::colData(sce)[, X, drop = FALSE])
+    X_mat <- as.matrix(SummarizedExperiment::colData(sce)[, X, drop = FALSE])
 
-  Z_mat <- NULL
-  if (!is.null(Z)) {
-    if (!is.character(Z) || length(Z) != 1L || is.na(Z)) {
-        stop("`Z` must be NULL or a single character string naming a reduced dimension.")
+    Z_mat <- NULL
+    if (!is.null(Z)) {
+        if (!is.character(Z) || length(Z) != 1L || is.na(Z)) {
+            stop("`Z` must be NULL or a single character string naming a reduced dimension.")
+        }
+        if (!Z %in% SingleCellExperiment::reducedDimNames(sce)) {
+            stop("`Z` = '", Z, "' not found in reducedDimNames(tables(sd)[[table]]). ",
+                 "Available: ", paste(SingleCellExperiment::reducedDimNames(sce), collapse = ", "))
+        }
+        Z_mat <- SingleCellExperiment::reducedDim(sce, Z)
     }
 
-    if (!Z %in% SingleCellExperiment::reducedDimNames(sce)) {
-        stop(
-        "`Z` = '", Z, "' not found in reducedDimNames(tables(sd)[[table]]). ",
-        "Available: ", paste(SingleCellExperiment::reducedDimNames(sce), collapse = ", ")
-        )
-    }
+    init_method <- match.arg(init_method)
 
-  Z_mat <- SingleCellExperiment::reducedDim(sce, Z)
-}
+    patchResult <- getPatches(xy = xy,
+                              X = X_mat,
+                              npatches = npatches,
+                              Z = Z_mat,
+                              alpha = alpha,
+                              beta = beta,
+                              hunger_weight = hunger_weight,
+                              max_elongation = max_elongation,
+                              max_radius = max_radius,
+                              mahal_radius = mahal_radius,
+                              n_candidates = n_candidates,
+                              n_iters = n_iters,
+                              init_method = init_method,
+                              init_gradient_k = init_gradient_k,
+                              init_gradient_elongation = init_gradient_elongation,
+                              x_weighted_ellipse_second_pass = x_weighted_ellipse_second_pass,
+                              x_ellipse_gamma = x_ellipse_gamma,
+                              x_ellipse_wmax = x_ellipse_wmax,
+                              log_iters = log_iters,
+                              verbose = verbose)
 
-  init_method <- match.arg(init_method)
-
-  patchResult <- getPatches(xy = xy,
-             X = X_mat,
-             npatches = npatches,
-             Z = Z_mat,
-             alpha = alpha,
-             beta = beta,
-             hunger_weight = hunger_weight,
-             max_elongation = max_elongation,
-             max_radius = max_radius,
-             mahal_radius = mahal_radius,
-             n_candidates = n_candidates,
-             n_iters = n_iters,
-             init_method = init_method,
-             init_gradient_k = init_gradient_k,
-             init_gradient_elongation = init_gradient_elongation,
-             x_weighted_ellipse_second_pass = x_weighted_ellipse_second_pass,
-             x_ellipse_gamma = x_ellipse_gamma,
-             x_ellipse_wmax = x_ellipse_wmax,
-             log_iters = log_iters,
-             verbose = verbose)
-
+    # getPatches() returns the patches of the cells in the order of the rows
+    # of `xy`, which are the columns of `sce`.
     if (log_iters) {
-        patch_vec      <- patchResult$patch[colnames(sce)]
-        membership_log <- patchResult$membership_log[colnames(sce), , drop = FALSE]
+        patch_vec <- patchResult$patch
         SingleCellExperiment::reducedDim(
-            sce, paste0(patch_column, "_iterations")
-        ) <- membership_log
-        patch_info <- list(patch = patch_vec, membership_log = membership_log)
+            sce, paste0(patch_column, "_iterations")) <- patchResult$membership_log
     } else {
-        patch_vec  <- patchResult[colnames(sce)]
-        patch_info <- patch_vec
+        patch_vec <- patchResult
     }
 
     SummarizedExperiment::colData(sce)[[patch_column]] <- patch_vec
-    sd <- spatialdataR::`table<-`(sd, i = table, value = sce)
+    spatialdataR::table(sd, table) <- sce
 
-    diagnostics <- NULL
+    # Patch polygons (convex hulls) as the shapes element `patch_shape`
+    polys <- getPatchPolys(xy = xy, patch = patch_vec)
+    if (nrow(polys) == 0) {
+        warning("No patch has three or more cells, so no patch polygons ",
+                "or patch table were stored.")
+        return(sd)
+    }
+    spatialdataR::shape(sd, patch_shape) <-
+        .sdShape(.patchPolysToSf(polys), instance_key = "patch")
+
+    # Patch table: one column per patch and no rows, annotating the patch
+    # polygons. getPatches() labels patches "1", "2", ..., so they are sorted
+    # numerically, as in getPatchDiagnostics().
+    patch_ids <- as.character(sort(as.integer(unique(stats::na.omit(patch_vec)))))
+    y <- SingleCellExperiment::SingleCellExperiment(
+        colData = S4Vectors::DataFrame(row.names = patch_ids)
+    )
     if (patch_diagnostics) {
+        # Patch diagnostics to colData, the connectivity curve (patches x k)
+        # to reducedDims and the assignment summary to metadata
         diagnostics <- getPatchDiagnostics(
             xy = xy,
             X = X_mat,
-            patches = patch_info,
+            patches = patchResult,
             k = k,
             strict_k = strict_k
         )
+        pd <- diagnostics$patch_diagnostics
+        SummarizedExperiment::colData(y) <- S4Vectors::DataFrame(
+            pd[match(patch_ids, pd$patch), setdiff(names(pd), "patch"),
+               drop = FALSE],
+            row.names = patch_ids, check.names = FALSE
+        )
+        cc <- diagnostics$connectivity_curve
+        ks <- sort(unique(cc$k))
+        curve <- matrix(NA_real_, nrow = length(patch_ids), ncol = length(ks),
+                        dimnames = list(patch_ids, paste0("k", ks)))
+        curve[cbind(match(cc$patch, patch_ids), match(cc$k, ks))] <-
+            cc$component_fraction
+        SingleCellExperiment::reducedDim(y, "connectivity_curve") <- curve
+        S4Vectors::metadata(y)$SpaceMosaic$assignment_summary <-
+            diagnostics$assignment_summary
     }
-    .sdAddPatchTable(
-        sd, xy, patch_vec,
-        patch_shape = patch_shape,
-        patch_table = patch_table,
-        diagnostics = diagnostics,
-        ss_log = if (log_iters) patchResult$ss_log
-    )
+    if (log_iters) {
+        # Per-iteration sum of squares (patches x iterations)
+        SingleCellExperiment::reducedDim(y, "ss_log") <-
+            patchResult$ss_log[patch_ids, , drop = FALSE]
+    }
+    spatialdataR::table(sd, patch_table) <-
+        .sdAnnotate(y, patch_shape, "patch", patch_ids)
+    sd
 }
 
 
@@ -759,7 +729,7 @@ patchDE.sd <- function(
     # patchDE() wraps its output when residuals are requested
     if (return_residuals) {
         SummarizedExperiment::assay(sce, residual_assay) <- t(de_res$residuals)
-        sd <- spatialdataR::`table<-`(sd, i = table, value = sce)
+        spatialdataR::table(sd, table) <- sce
         de_res <- de_res$de
     }
 
@@ -788,7 +758,8 @@ patchDE.sd <- function(
         predictors = predictors,
         patches = colnames(ests)
     )
-    spatialdataR::`table<-`(sd, i = patch_table, value = patch_sce)
+    spatialdataR::table(sd, patch_table) <- patch_sce
+    sd
 }
 
 #' Meta-analyse patch-level differential expression across an embedding
@@ -985,7 +956,8 @@ patchMetaAnalysis.sd <- function(
     S4Vectors::metadata(patch_sce)$SpaceMosaic$subgroups_summary <-
         subgroups_summary
 
-    spatialdataR::`table<-`(sd, i = patch_table, value = patch_sce)
+    spatialdataR::table(sd, patch_table) <- patch_sce
+    sd
 }
 
 #' Moran's I test on a SpatialData object
@@ -1118,6 +1090,7 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
         p_adjust_method = p_adjust_method,
         adjustment_scope = adjustment_scope
     )
-    spatialdataR::`table<-`(sd, i = patch_table, value = patch_sce)
+    spatialdataR::table(sd, patch_table) <- patch_sce
+    sd
 }
 

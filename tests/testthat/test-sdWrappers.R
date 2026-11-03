@@ -28,9 +28,15 @@ with_patch <- function(patch) {
   SummarizedExperiment::colData(spe_patch)$patch <- patch
   sd_patch <- spe_to_spatialdata(spe_patch)
   xy <- SpaceMosaic:::.sdCoords(sd_patch, sd_table(sd_patch))
-  sd_patch <- SpaceMosaic:::.sdAddPatchTable(
-    sd_patch, xy, patch, patch_shape = "patch_polys", patch_table = "patches"
-  )
+  polys <- getPatchPolys(xy = xy, patch = patch)
+  spatialdataR::shape(sd_patch, "patch_polys") <- SpaceMosaic:::.sdShape(
+    SpaceMosaic:::.patchPolysToSf(polys), instance_key = "patch")
+  ids <- unique(as.character(patch[!is.na(patch)]))
+  ids <- ids[order(as.numeric(ids))]
+  patches <- SingleCellExperiment::SingleCellExperiment(
+    colData = S4Vectors::DataFrame(row.names = ids))
+  spatialdataR::table(sd_patch, "patches") <-
+    SpaceMosaic:::.sdAnnotate(patches, "patch_polys", "patch", ids)
   list(spe = spe_patch, sd = sd_patch)
 }
 
@@ -256,7 +262,7 @@ test_that("subsetting the patch table drops the polygons of excluded patches", {
   )
   patches <- sd_table(result, "patches")
   keep <- colnames(patches)[c(3, 1)]
-  result <- spatialdataR::`table<-`(result, i = "patches", value = patches[, keep])
+  spatialdataR::table(result, "patches") <- patches[, keep]
 
   polys <- spatialdataR::data(spatialdataR::shapes(result)$patch_polys) |>
     sf::st_as_sf()
@@ -680,7 +686,7 @@ test_that(".sd wrappers take coordinates from a labels element", {
   expect_identical(rownames(xy), colnames(tab))
 
   SummarizedExperiment::colData(tab)$g <- xy[, 1]
-  blobs <- spatialdataR::`table<-`(blobs, i = 1, value = tab)
+  spatialdataR::table(blobs, 1) <- tab
   result <- suppressWarnings(getPatches.sd(blobs, X = "g", npatches = 2,
                                            verbose = FALSE))
   expect_false(anyNA(sd_table(result)$patch))
@@ -713,10 +719,10 @@ test_that(".sdCoords requires fully annotated tables", {
   spatialdataR::instances(bad_ids) <- seq_len(ncol(tab)) + 1e6
   expect_error(coords(bad_ids), "have no matching geometry")
 
-  sd_no_ids <- spatialdataR::`shape<-`(
-    sd, "shape1",
-    value = SpaceMosaic:::.sdShape(sf::st_as_sf(
-      data.frame(x = seq_len(ncol(tab)), y = 0), coords = c("x", "y"))))
+  sd_no_ids <- sd
+  spatialdataR::shape(sd_no_ids, "shape1") <- SpaceMosaic:::.sdShape(
+    sf::st_as_sf(data.frame(x = seq_len(ncol(tab)), y = 0),
+                 coords = c("x", "y")))
   expect_error(coords(tab, sd_no_ids), "has no instance ID column")
 })
 
