@@ -9,11 +9,13 @@ getMoranGlobal.spe(
   assay_name = "residuals",
   patch_column = "patch",
   k = 10L,
+  inference_method = c("permutation", "ols"),
   n_permutations = 0L,
   alternative = c("greater", "less", "two.sided"),
   p_adjust_method = "BH",
   adjustment_scope = c("global", "patch", "gene"),
-  verbose = TRUE
+  verbose = TRUE,
+  predictor_cols = NULL
 )
 }
 \arguments{
@@ -29,6 +31,12 @@ stored. Default \code{"patch"}.}
 not smaller than the number of observations, it is reduced to \code{n - 1} with
 a warning. Default 10.}
 
+\item{inference_method}{Inference method: \code{"permutation"} (default) retains the
+descriptive/permutation calculation controlled by \code{n_permutations};
+\code{"ols"} uses analytical moments corrected for an OLS regression and
+approximate normal p-values. Additional model types require their own
+correction.}
+
 \item{n_permutations}{Non-negative integer giving the number of random
 permutations used to calculate the empirical p-value. Use 0 for a
 descriptive calculation without p-values. Default 0.}
@@ -36,11 +44,11 @@ descriptive calculation without p-values. Default 0.}
 \item{alternative}{Direction of the alternative hypothesis: \code{"greater"}
 tests for positive spatial autocorrelation, \code{"less"} for negative spatial
 autocorrelation, and \code{"two.sided"} for either direction. Used only when
-\code{n_permutations > 0}.}
+permutation or OLS inference is requested.}
 
 \item{p_adjust_method}{Method passed to \code{\link[stats:p.adjust]{stats::p.adjust()}} for multiple-test
 correction. Use \code{"none"} to leave p-values unadjusted. This has no effect
-when \code{n_permutations = 0}. Default \code{"BH"}.}
+when inference is not requested. Default \code{"BH"}.}
 
 \item{adjustment_scope}{Scope of the multiple-test correction: \code{"global"}
 across every gene-patch test, \code{"patch"} separately within each patch, or
@@ -48,20 +56,94 @@ across every gene-patch test, \code{"patch"} separately within each patch, or
 
 \item{verbose}{Logical; show the number of gene-patch combinations, the
 permutation workload, and a progress bar over patches. Default TRUE.}
+
+\item{predictor_cols}{Character vector naming the columns of \code{colData(spe)}
+used as predictors in the fitted regression, as in \code{\link[=patchDE.spe]{patchDE.spe()}}.
+Required for \code{inference_method = "ols"}; otherwise must be NULL. An empty
+character vector specifies an intercept-only model.}
 }
 \value{
-A data frame with one row per gene and patch. It contains patch and
-gene identifiers, number of cells, observed and expected Moran's I, raw and
-adjusted empirical p-values, graph and permutation settings, and \code{status}.
-Raw and adjusted p-values are \code{NA} when \code{n_permutations = 0}. A status of
-\code{"ok"} indicates a completed calculation; non-testable inputs such as
-constant or non-finite residuals return missing statistics with an
-explanatory status rather than stopping the remaining calculations.
+A data frame with one row per gene and patch. Columns are ordered
+as follows:
+\describe{
+\item{\code{patch}, \code{gene}, \code{n_cells}}{Identifiers and patch size.}
+\item{\code{observed}, \code{expected}, \code{variance}}{Observed Moran's I and its null
+expectation and variance. The variance is analytical for OLS and \code{NA}
+for descriptive/permutation calculations.}
+\item{\code{p_value}, \code{p_adjusted}, \code{status}}{Raw and adjusted p-values and
+calculation status. P-values are \code{NA} in descriptive mode.}
+\item{\code{inference_method}, \code{alternative}, \code{n_permutations}}{Inference
+settings.}
+\item{\code{k}, \code{effective_k}}{Requested and effective graph settings.}
+}
+A status of \code{"ok"} indicates a completed calculation; non-testable inputs
+such as constant or non-finite residuals return missing statistics with
+an explanatory status rather than stopping the remaining calculations.
 }
 \description{
 Extracts
 residuals from the specified assay and spatial coordinates from
 \code{spatialCoords(spe)}, then dispatches to \code{getMoranGlobal}.
+}
+\details{
+Moran's I measures whether observations connected in the spatial graph tend
+to have similar values. Values larger than expected indicate that similar
+residuals cluster in space; values smaller than expected indicate that
+neighboring residuals tend to be dissimilar. A value near its expectation
+under random spatial arrangement provides little evidence of residual
+spatial autocorrelation.
+
+Under random spatial arrangement, the finite-sample expectation is
+\code{-1 / (n - 1)}, where \code{n} is the number of cells in the patch. This is
+the permutation reference, not generally the expectation for fitted
+regression residuals. For OLS inference, \code{expected} instead contains the
+model-corrected reference described below.
+For descriptive screening of positive autocorrelation in patches with at
+least 50 observations, values between the expectation and 0.1 often indicate
+little residual structure, values from 0.1 to 0.3 indicate weak structure,
+and values above 0.3 warrant inspection of residual maps and
+model-sensitivity analyses. Values substantially below the expectation may
+indicate negative spatial structure and also warrant inspection. These
+ranges are diagnostic guides, not inferential thresholds: interpretation
+also depends on patch geometry and the spatial weights graph.
+
+By default, \code{inference_method = "permutation"} with \code{n_permutations = 0}
+calculates Moran's I descriptively and
+returns missing raw and adjusted p-values. With a positive number of
+permutations, the observed statistic is compared with statistics obtained
+by randomly permuting the residuals while keeping the spatial graph fixed.
+The empirical p-value is \code{(b + 1) / (n_permutations + 1)}, where \code{b} is the
+number of permuted statistics at least as extreme as the observed one. Thus,
+the smallest attainable p-value is \code{1 / (n_permutations + 1)}.
+
+Write the residual vector within one gene and patch as \code{r} and its centered
+values as \code{z = r - mean(r)}. The spatial weights matrix \code{W} is symmetric and
+binary, with \code{S0 = sum(W)}. Descriptive and analytical OLS calculations
+process genes in blocks of 256 using sparse matrix multiplication.
+Permutation tests retain gene order and seeded reproducibility. Global
+Moran's I is
+\deqn{I_{\mathrm{global}} = \frac{n}{S_0}
+  \frac{\mathbf{z}^{\top} W\mathbf{z}}{\mathbf{z}^{\top}\mathbf{z}}.}
+
+For \code{inference_method = "ols"}, moments are calculated once per patch using the
+design matrix and spatial graph. They are exact under independent Gaussian
+errors of common variance, conditional on the design. Normal p-values are
+approximate. No permutations are performed and \code{n_permutations} must be zero.
+The null expectation generally differs from \code{-1 / (n - 1)}: fitting the
+regression induces dependence among residuals, even when the underlying
+errors are independent. With design matrix \eqn{X}, effective rank \eqn{p},
+\eqn{\nu = n-p} and \eqn{P = I_n - X(X^\top X)^{-1}X^\top} (or the equivalent orthogonal
+projection for a rank-deficient design), the corrected expectation is
+\deqn{E_0[I \mid X] = \frac{n}{S_0}
+  \frac{\operatorname{tr}(PW)}{\nu}.}
+The corrected variance is
+\deqn{\operatorname{Var}_0(I \mid X) =
+  \left(\frac{n}{S_0}\right)^2 \frac{2}{\nu(\nu+2)}
+  \left[\operatorname{tr}(PWPW) -
+  \frac{\operatorname{tr}(PW)^2}{\nu}\right].}
+With an intercept-only model, the expectation reduces to \code{-1 / (n - 1)}.
+The returned \code{expected} column reports the expectation for the chosen inference
+method. It is the reference used for the corresponding p-value.
 }
 \examples{
 library(SpatialExperiment)
@@ -76,5 +158,6 @@ de_result <- patchDE.spe(spe_use,
   predictor_cols = "distance_to_fibroblast",
   return_residuals = TRUE
 )
-moran_result <- getMoranGlobal.spe(de_result$spe[1:10,])
+moran_result <- getMoranGlobal.spe(de_result$spe[1:10,],
+  inference_method = "ols", predictor_cols = "distance_to_fibroblast")
 }

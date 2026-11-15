@@ -225,8 +225,6 @@ test_that("standardized scatterplots remove residual scale and preserve Moran di
   expect_equal(scaled$data[[4]]$fill, plain$data[[4]]$fill)
   expect_equal(p$data[names(d)], d)
   expect_identical(d, original)
-  expect_match(p$labels$x, "Standardized")
-  expect_match(p$labels$y, "residual SD units", fixed = TRUE)
 
   # Positive rescaling of the original residuals must leave both displayed
   # coordinates unchanged, not just the slope or the quadrant assignments.

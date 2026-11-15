@@ -19,7 +19,9 @@
 #'   statistics on a scale whose within-patch mean equals global Moran's I.
 #'   Default FALSE.
 #' @param size Non-negative numeric point size, passed to `ggplot2`.
-#' @param alpha Numeric point opacity between zero and one.
+#' @param alpha Numeric point opacity between zero and one. For quadrants and
+#'   scatterplots with a significance cutoff, significant cells use this value;
+#'   other cells and missing tests use 20% of it.
 #' @param background Optional data frame with finite numeric columns `x`, `y`.
 #'   Drawn in grey behind the selected cells. Additional columns are ignored.
 #' @param background_size Non-negative numeric point size for background
@@ -32,6 +34,14 @@
 #'   distances on both axes; `"free"` allows the panel to fill the available
 #'   space, potentially stretching the spatial geometry.
 #'
+#' @param significance_level For `plotMoranQuadrants()` and `plotMoranScatter()`
+#'   only. Optional p-value cutoff in (0, 1]. NULL (default)
+#'   uses `alpha` for every cell. Otherwise, cells with `p_column` strictly
+#'   below the cutoff retain that opacity; others and missing p-values use
+#'   `alpha * 0.2`. Colors, sizes, cells and scatterplot slopes are unchanged.
+#' @param p_column For quadrants and scatterplots, name of the column used for
+#'   significance selection. Default `"p_adjusted"`; `"p_value"` selects raw p-values. Adjustment should be done
+#'   on the intended test family before subsetting genes or patches for plotting.
 #' @details
 #' `plotMoranResiduals()` maps centered residuals with a diverging fill scale
 #' centered at zero. With `standardize = TRUE`, only the plotting variable is
@@ -42,7 +52,7 @@
 #' `plotMoranLocal()` maps the unmodified `local_i` values by default, with a diverging
 #' fill scale centered at zero and symmetric limits. Positive values indicate
 #' concordant residual and spatial lag signs (High-High or Low-Low); negative
-#' values indicate discordant signs (High-Low or Low-High). Colors describe
+#' values indicate discordant signs (High-Low or Low-High). By default, colors describe
 #' local association, not statistical significance. Values are not restricted
 #' to the interval from -1 to 1. With the binary, non-row-standardized weights used by
 #' [getMoranLocal()], magnitudes also depend on the number of graph neighbors.
@@ -62,7 +72,7 @@
 #'
 #' `plotMoranQuadrants()` maps descriptive quadrants with the same palette used
 #' by `plotMoranScatter()`. Cells with a missing quadrant (on a zero axis) are
-#' grey. Quadrant colors do not indicate statistical significance.
+#' grey. Without a significance cutoff, colors are purely descriptive.
 #'
 #' `plotMoranScatter()` plots `residual_centered` against `lag_scaled`, with
 #' reference axes at zero and a line through the origin. Its slope is
@@ -76,6 +86,12 @@
 #' own standard deviation. Plot data retain the input columns and include
 #' `residual_plot` and `lag_plot`, the displayed coordinates. For visual
 #' comparisons, also use common axis limits and panel proportions.
+#'
+#' In quadrants and scatterplots with `significance_level` set, the p-value
+#' column must be numeric in `[0, 1]`
+#' or NA. The alpha legend shows the cutoff and relative opacity (full versus 20%).
+#' Unclassified quadrants retain their grey fill, with opacity determined by
+#' the local test.
 #'
 #' All spatial maps show selected patches together in their original coordinates
 #' with a shared fill scale. Spatial maps use a fixed aspect ratio by default;
@@ -127,7 +143,8 @@ plotMoranResiduals <- function(data, standardize = FALSE, size = 1, alpha = 1,
     ) +
     ggplot2::scale_fill_gradient2(
       low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
-      limits = c(-limit, limit)
+      limits = c(-limit, limit), na.value = "grey70",
+      guide = ggplot2::guide_colorbar(order = 1)
     ) +
     ggplot2::labs(
       fill = if (standardize) "Scaled centered residual" else "Centered residual"
@@ -159,7 +176,8 @@ plotMoranLocal <- function(data, standardize = FALSE, size = 1, alpha = 1,
     ) +
     ggplot2::scale_fill_gradient2(
       low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
-      limits = c(-limit, limit)
+      limits = c(-limit, limit), na.value = "grey70",
+      guide = ggplot2::guide_colorbar(order = 1)
     ) +
     ggplot2::labs(
       fill = if (standardize) "Scaled local Moran's I" else "Local Moran's I"
@@ -172,20 +190,25 @@ plotMoranLocal <- function(data, standardize = FALSE, size = 1, alpha = 1,
 plotMoranQuadrants <- function(data, size = 1, alpha = 1,
                                background = NULL, polygons = NULL,
                                background_size = 0.5, background_alpha = 0.3,
-                               aspect = c("fixed", "free")) {
+                               aspect = c("fixed", "free"),
+                              significance_level = NULL, p_column = "p_adjusted") {
   aspect <- match.arg(aspect)
-  data <- .prepareMoranPlotData(data, c("x", "y", "quadrant"), size, alpha)
+  data <- .prepareMoranPlotData(data, c("x", "y", "quadrant"), size, alpha,
+                                 significance_level, p_column)
   colors <- .moranQuadrantColors()
+
+  alpha_group <- if (is.null(significance_level)) "Significant" else as.name("significance_plot")
 
   .moranMapBase(data, background, polygons, background_size, background_alpha, aspect) +
     ggplot2::geom_point(
-      ggplot2::aes(fill = !!as.name("quadrant")),
-      shape = 21, color = "grey30", stroke = 0.15, size = size, alpha = alpha
+      ggplot2::aes(fill = !!as.name("quadrant"), alpha = !!alpha_group),
+      shape = 21, color = "grey30", stroke = 0.15, size = size, show.legend = TRUE
     ) +
+    .moranOpacityScale(alpha, significance_level, p_column) +
     ggplot2::scale_fill_manual(
       values = colors, limits = names(colors), breaks = names(colors),
-      drop = FALSE, na.value = "grey70", 
-      guide = ggplot2::guide_legend(override.aes = list(size = 3, alpha = 1), 
+      drop = FALSE, na.value = "grey70",
+      guide = ggplot2::guide_legend(order = 1, override.aes = list(shape = 21, size = 3, alpha = 1),
         theme = ggplot2::theme(legend.margin = ggplot2::margin(0, 0, 0, 0)))
     ) +
     ggplot2::labs(fill = "Residual-lag quadrant")
@@ -194,8 +217,10 @@ plotMoranQuadrants <- function(data, size = 1, alpha = 1,
 
 #' @rdname plotMoranResiduals
 #' @export
-plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7) {
-  data <- .prepareMoranPlotData(data, c("lag_scaled", "quadrant"), size, alpha)
+plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7,
+                              significance_level = NULL, p_column = "p_adjusted") {
+  data <- .prepareMoranPlotData(data, c("lag_scaled", "quadrant"), size, alpha,
+                                 significance_level, p_column)
   if (length(unique(data$patch)) != 1L) {
     stop("plotMoranScatter() requires one assigned patch.")
   }
@@ -213,6 +238,8 @@ plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7) {
   }
   colors <- .moranQuadrantColors()
 
+  alpha_group <- if (is.null(significance_level)) "Significant" else as.name("significance_plot")
+
   ggplot2::ggplot(data, ggplot2::aes(
     x = !!as.name("residual_plot"), y = !!as.name("lag_plot")
   )) +
@@ -220,13 +247,14 @@ plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7) {
     ggplot2::geom_vline(xintercept = 0, color = "grey80", linetype = "dashed") +
     ggplot2::geom_abline(intercept = 0, slope = observed, color = "grey40") +
     ggplot2::geom_point(
-      ggplot2::aes(fill = !!as.name("quadrant")),
-      shape = 21, color = "grey30", stroke = 0.15, size = size, alpha = alpha
+      ggplot2::aes(fill = !!as.name("quadrant"), alpha = !!alpha_group),
+      shape = 21, color = "grey30", stroke = 0.15, size = size, show.legend = TRUE
     ) +
+    .moranOpacityScale(alpha, significance_level, p_column) +
     ggplot2::scale_fill_manual(
       values = colors, limits = names(colors), breaks = names(colors),
-      drop = FALSE, na.value = "grey70", 
-      guide = ggplot2::guide_legend(override.aes = list(size = 3, alpha = 1), 
+      drop = FALSE, na.value = "grey70",
+      guide = ggplot2::guide_legend(order = 1, override.aes = list(shape = 21, size = 3, alpha = 1),
         theme = ggplot2::theme(legend.margin = ggplot2::margin(0, 0, 0, 0)))
     ) +
     ggplot2::theme_minimal() +
@@ -238,7 +266,8 @@ plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7) {
 }
 
 
-.prepareMoranPlotData <- function(data, columns, size, alpha) {
+.prepareMoranPlotData <- function(data, columns, size, alpha,
+                                   significance_level = NULL, p_column = "p_adjusted") {
   if (!requireNamespace("ggplot2", quietly = TRUE)) {
     stop("Install the optional package 'ggplot2' to plot Moran diagnostics.")
   }
@@ -292,7 +321,29 @@ plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7) {
       alpha < 0 || alpha > 1) {
     stop("alpha must be a finite number between zero and one.")
   }
-  as.data.frame(data)
+  data <- as.data.frame(data)
+  if (is.null(significance_level)) return(data)
+
+  # Retain missing-test status in the data; opacity groups it with non-significance.
+  if (!is.numeric(significance_level) || length(significance_level) != 1L ||
+      !is.finite(significance_level) || significance_level <= 0 || significance_level > 1) {
+    stop("significance_level must be NULL or a number in (0, 1].")
+  }
+  if (!is.character(p_column) || length(p_column) != 1L ||
+      is.na(p_column) || !p_column %in% names(data)) {
+    stop("p_column must name a p-value column in data.")
+  }
+  p <- data[[p_column]]
+  if (!is.numeric(p) || any(!is.na(p) & (!is.finite(p) | p < 0 | p > 1))) {
+    stop("The p-value column must contain numbers in [0, 1] or NA.")
+  }
+  data$significant <- ifelse(is.na(p), NA, p < significance_level)
+  data$significance <- ifelse(is.na(p), "Not tested",
+                             ifelse(data$significant, "Significant", "Not significant"))
+  data$significance_plot <- factor(
+    ifelse(!is.na(p) & p < significance_level, "Significant", "Not significant / not tested"),
+    levels = c("Significant", "Not significant / not tested"))
+  data
 }
 
 
@@ -349,3 +400,16 @@ plotMoranScatter <- function(data, standardize = FALSE, size = 1, alpha = 0.7) {
     "High-Low" = "#FDAE61", "Low-High" = "#66C2A5")
 }
 
+# Shared opacity settings: changing the relative contrast here updates all
+# quadrant and scatter plots and their legends; alpha is the per-plot maximum.
+.moranOpacityScale <- function(alpha, significance_level, p_column) {
+  opacity <- c("Significant" = 1, "Not significant / not tested" = 0.2)
+  ggplot2::scale_alpha_manual(
+    name = if (is.null(significance_level)) NULL else
+      sprintf("Local significance\n(%s < %g)", p_column, significance_level),
+    values = alpha * opacity, limits = names(opacity), drop = FALSE,
+    guide = if (is.null(significance_level)) "none" else ggplot2::guide_legend(
+      order = 2, override.aes = list(alpha = unname(opacity), fill = "grey30", size = 3),
+      theme = ggplot2::theme(legend.margin = ggplot2::margin(0, 0, 0, 0)))
+  )
+}

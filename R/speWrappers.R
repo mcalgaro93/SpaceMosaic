@@ -703,28 +703,28 @@ patchMetaAnalysis.spe <- function(
 #' @param k Number of nearest neighbors used to construct the graph. If `k` is
 #'   not smaller than the number of observations, it is reduced to `n - 1` with
 #'   a warning. Default 10.
+#' @param predictor_cols Character vector naming the columns of `colData(spe)`
+#'   used as predictors in the fitted regression, as in [patchDE.spe()].
+#'   Required for `inference_method = "ols"`; otherwise must be NULL. An empty
+#'   character vector specifies an intercept-only model.
 #' @param n_permutations Non-negative integer giving the number of random
 #'   permutations used to calculate the empirical p-value. Use 0 for a
 #'   descriptive calculation without p-values. Default 0.
 #' @param alternative Direction of the alternative hypothesis: `"greater"`
 #'   tests for positive spatial autocorrelation, `"less"` for negative spatial
 #'   autocorrelation, and `"two.sided"` for either direction. Used only when
-#'   `n_permutations > 0`.
+#'   permutation or OLS inference is requested.
 #' @param p_adjust_method Method passed to [stats::p.adjust()] for multiple-test
 #'   correction. Use `"none"` to leave p-values unadjusted. This has no effect
-#'   when `n_permutations = 0`. Default `"BH"`.
+#'   when inference is not requested. Default `"BH"`.
 #' @param adjustment_scope Scope of the multiple-test correction: `"global"`
 #'   across every gene-patch test, `"patch"` separately within each patch, or
 #'   `"gene"` separately within each gene. Default `"global"`.
+#' @inheritParams getMoranGlobal
+#' @inherit getMoranGlobal details
 #' @param verbose Logical; show the number of gene-patch combinations, the
 #'   permutation workload, and a progress bar over patches. Default TRUE.
-#' @return A data frame with one row per gene and patch. It contains patch and
-#'   gene identifiers, number of cells, observed and expected Moran's I, raw and
-#'   adjusted empirical p-values, graph and permutation settings, and `status`.
-#'   Raw and adjusted p-values are `NA` when `n_permutations = 0`. A status of
-#'   `"ok"` indicates a completed calculation; non-testable inputs such as
-#'   constant or non-finite residuals return missing statistics with an
-#'   explanatory status rather than stopping the remaining calculations.
+#' @inherit getMoranGlobal return
 #'
 #' @importFrom methods is
 #' @importFrom SummarizedExperiment assayNames assay colData
@@ -743,59 +743,68 @@ patchMetaAnalysis.spe <- function(
 #'   predictor_cols = "distance_to_fibroblast",
 #'   return_residuals = TRUE
 #' )
-#' moran_result <- getMoranGlobal.spe(de_result$spe[1:10,])
+#' moran_result <- getMoranGlobal.spe(de_result$spe[1:10,],
+#'   inference_method = "ols", predictor_cols = "distance_to_fibroblast")
 #' @export
 
-getMoranGlobal.spe <- function(spe, assay_name = 'residuals' , patch_column = "patch", k = 10L,
-                      n_permutations = 0L,
-                      alternative = c("greater", "less", "two.sided"),
-                      p_adjust_method = "BH",
-                      adjustment_scope = c("global", "patch", "gene"),
-                      verbose = TRUE){
-
-
-
-                  if (!is(spe, "SpatialExperiment")) {
-                    stop("'spe' must be a SpatialExperiment object.")
-                  }
-
-                  if (!is.character(assay_name) || length(assay_name) != 1) {
-                    stop("'assay_name' must be a single character string.")
-                  }
-
-                  if (!assay_name %in% assayNames(spe)) {
-                    stop(sprintf("'%s' not found in assay names of 'spe'. Available assays: %s",
-                                assay_name, paste(assayNames(spe), collapse = ", ")))
-                  }
-
-                  if (!patch_column %in% colnames(colData(spe))) {
-                    stop(sprintf("'%s' not found in colData(spe). Available: %s",
-                                patch_column, paste(colnames(colData(spe)), collapse = ", ")))
-                  }
-
-                  res <- getMoranGlobal( residuals = t(assay(spe,assay_name)),
-                                          xy = spatialCoords(spe),
-                                          patch = colData(spe)[[patch_column]],
-                                          k = k,
-                                          n_permutations = n_permutations,
-                                          alternative = alternative,
-                                          p_adjust_method = p_adjust_method,
-                                          adjustment_scope = adjustment_scope,
-                                          verbose = verbose)
-                  return(res)
-                      }
+getMoranGlobal.spe <- function(spe, assay_name = "residuals",
+                               patch_column = "patch", k = 10L,
+                               inference_method = c("permutation", "ols"),
+                               n_permutations = 0L,
+                               alternative = c("greater", "less", "two.sided"),
+                               p_adjust_method = "BH",
+                               adjustment_scope = c("global", "patch", "gene"),
+                               verbose = TRUE, predictor_cols = NULL) {
+  if (!is(spe, "SpatialExperiment")) {
+    stop("'spe' must be a SpatialExperiment object.")
+  }
+  if (!is.character(assay_name) || length(assay_name) != 1L) {
+    stop("'assay_name' must be a single character string.")
+  }
+  if (!assay_name %in% assayNames(spe)) {
+    stop(sprintf("'%s' not found in assay names of 'spe'. Available assays: %s",
+                 assay_name, paste(assayNames(spe), collapse = ", ")))
+  }
+  if (!patch_column %in% colnames(colData(spe))) {
+    stop(sprintf("'%s' not found in colData(spe). Available: %s",
+                 patch_column, paste(colnames(colData(spe)), collapse = ", ")))
+  }
+  inference_method <- match.arg(inference_method)
+  df <- NULL
+  if (inference_method == "ols") {
+    if (is.null(predictor_cols) || !is.character(predictor_cols) ||
+        anyNA(predictor_cols) || anyDuplicated(predictor_cols)) {
+      stop("predictor_cols must be a character vector of colData names.")
+    }
+    missing_cols <- setdiff(predictor_cols, colnames(colData(spe)))
+    if (length(missing_cols) > 0L) {
+      stop("The following predictor_cols are not columns of colData(spe): ",
+           paste(missing_cols, collapse = ", "))
+    }
+    df <- as.data.frame(colData(spe)[, predictor_cols, drop = FALSE])
+  } else if (!is.null(predictor_cols)) {
+    stop("predictor_cols is only used when inference_method = 'ols'.")
+  }
+  getMoranGlobal(
+    residuals = t(assay(spe, assay_name)), xy = spatialCoords(spe),
+    patch = colData(spe)[[patch_column]], k = k,
+    inference_method = inference_method, n_permutations = n_permutations,
+    alternative = alternative, p_adjust_method = p_adjust_method,
+    adjustment_scope = adjustment_scope, verbose = verbose, df = df
+  )
+}
 
 
 #' Calculate local Moran diagnostics for a SpatialExperiment
 #'
 #' Extract residuals, coordinates and patch assignments from a
-#' \code{SpatialExperiment} and call [getMoranLocal()]. No local significance
-#' tests are performed. Subset genes or complete patches before calling to
+#' \code{SpatialExperiment} and call [getMoranLocal()]. Optional OLS inference
+#' uses `predictor_cols` as in [patchDE.spe()]. Subset genes or complete patches to
 #' limit the cell-level output. Cell identifiers are taken from
 #' \code{colnames(spe)}.
 #'
-#' @inheritParams getMoranGlobal.spe
 #' @inheritParams getMoranLocal
+#' @inheritParams getMoranGlobal.spe
 #' @param verbose Logical; report the workload and show progress over patches.
 #' @return The cell-level data frame described in [getMoranLocal()].
 #'   `cell_index` refers to the columns of the supplied `spe`.
@@ -812,7 +821,11 @@ getMoranGlobal.spe <- function(spe, assay_name = 'residuals' , patch_column = "p
 #' @export
 getMoranLocal.spe <- function(spe, assay_name = "residuals",
                               patch_column = "patch", k = 10L,
-                              verbose = TRUE) {
+                              inference_method = c("none", "ols"),
+                              alternative = c("two.sided", "greater", "less"),
+                              p_adjust_method = "BH",
+                              adjustment_scope = c("global", "patch", "gene"),
+                              verbose = TRUE, predictor_cols = NULL) {
   if (!is(spe, "SpatialExperiment")) {
     stop("'spe' must be a SpatialExperiment object.")
   }
@@ -832,7 +845,26 @@ getMoranLocal.spe <- function(spe, assay_name = "residuals",
                  patch_column, paste(colnames(colData(spe)), collapse = ", ")))
   }
 
+  inference_method <- match.arg(inference_method)
+  df <- NULL
+  if (inference_method == "ols") {
+    if (is.null(predictor_cols) || !is.character(predictor_cols) ||
+        anyNA(predictor_cols) || anyDuplicated(predictor_cols)) {
+      stop("predictor_cols must be a character vector of colData names.")
+    }
+    missing_cols <- setdiff(predictor_cols, colnames(colData(spe)))
+    if (length(missing_cols) > 0L) {
+      stop("The following predictor_cols are not columns of colData(spe): ",
+           paste(missing_cols, collapse = ", "))
+    }
+    df <- as.data.frame(colData(spe)[, predictor_cols, drop = FALSE])
+  } else if (!is.null(predictor_cols)) {
+    stop("predictor_cols is only used when inference_method = 'ols'.")
+  }
+
   getMoranLocal(residuals = t(assay(spe, assay_name)),
                 xy = spatialCoords(spe), patch = colData(spe)[[patch_column]],
-                k = k, verbose = verbose)
+                k = k, inference_method = inference_method,
+                alternative = alternative, p_adjust_method = p_adjust_method,
+                adjustment_scope = adjustment_scope, verbose = verbose, df = df)
 }

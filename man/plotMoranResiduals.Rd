@@ -39,10 +39,19 @@ plotMoranQuadrants(
   polygons = NULL,
   background_size = 0.5,
   background_alpha = 0.3,
-  aspect = c("fixed", "free")
+  aspect = c("fixed", "free"),
+  significance_level = NULL,
+  p_column = "p_adjusted"
 )
 
-plotMoranScatter(data, standardize = FALSE, size = 1, alpha = 0.7)
+plotMoranScatter(
+  data,
+  standardize = FALSE,
+  size = 1,
+  alpha = 0.7,
+  significance_level = NULL,
+  p_column = "p_adjusted"
+)
 }
 \arguments{
 \item{data}{Data frame returned by \code{\link[=getMoranLocal]{getMoranLocal()}}, subset to one gene and
@@ -59,7 +68,9 @@ Default FALSE.}
 
 \item{size}{Non-negative numeric point size, passed to \code{ggplot2}.}
 
-\item{alpha}{Numeric point opacity between zero and one.}
+\item{alpha}{Numeric point opacity between zero and one. For quadrants and
+scatterplots with a significance cutoff, significant cells use this value;
+other cells and missing tests use 20\% of it.}
 
 \item{background}{Optional data frame with finite numeric columns \code{x}, \code{y}.
 Drawn in grey behind the selected cells. Additional columns are ignored.}
@@ -76,6 +87,16 @@ one, independent of \code{alpha}. Default 0.3.}
 \item{aspect}{Spatial map aspect ratio: \code{"fixed"} (default) preserves equal
 distances on both axes; \code{"free"} allows the panel to fill the available
 space, potentially stretching the spatial geometry.}
+
+\item{significance_level}{For \code{plotMoranQuadrants()} and \code{plotMoranScatter()}
+only. Optional p-value cutoff in (0, 1]. NULL (default)
+uses \code{alpha} for every cell. Otherwise, cells with \code{p_column} strictly
+below the cutoff retain that opacity; others and missing p-values use
+\code{alpha * 0.2}. Colors, sizes, cells and scatterplot slopes are unchanged.}
+
+\item{p_column}{For quadrants and scatterplots, name of the column used for
+significance selection. Default \code{"p_adjusted"}; \code{"p_value"} selects raw p-values. Adjustment should be done
+on the intended test family before subsetting genes or patches for plotting.}
 }
 \value{
 A \code{ggplot} object. The input data frame is not modified.
@@ -99,7 +120,7 @@ Standardization is performed separately within each patch.
 \code{plotMoranLocal()} maps the unmodified \code{local_i} values by default, with a diverging
 fill scale centered at zero and symmetric limits. Positive values indicate
 concordant residual and spatial lag signs (High-High or Low-Low); negative
-values indicate discordant signs (High-Low or Low-High). Colors describe
+values indicate discordant signs (High-Low or Low-High). By default, colors describe
 local association, not statistical significance. Values are not restricted
 to the interval from -1 to 1. With the binary, non-row-standardized weights used by
 \code{\link[=getMoranLocal]{getMoranLocal()}}, magnitudes also depend on the number of graph neighbors.
@@ -119,7 +140,7 @@ Use common fill limits when comparing separate maps across genes or patches.
 
 \code{plotMoranQuadrants()} maps descriptive quadrants with the same palette used
 by \code{plotMoranScatter()}. Cells with a missing quadrant (on a zero axis) are
-grey. Quadrant colors do not indicate statistical significance.
+grey. Without a significance cutoff, colors are purely descriptive.
 
 \code{plotMoranScatter()} plots \code{residual_centered} against \code{lag_scaled}, with
 reference axes at zero and a line through the origin. Its slope is
@@ -133,6 +154,12 @@ units for comparisons across genes or patches. The lag is not divided by its
 own standard deviation. Plot data retain the input columns and include
 \code{residual_plot} and \code{lag_plot}, the displayed coordinates. For visual
 comparisons, also use common axis limits and panel proportions.
+
+In quadrants and scatterplots with \code{significance_level} set, the p-value
+column must be numeric in \verb{[0, 1]}
+or NA. The alpha legend shows the cutoff and relative opacity (full versus 20\%).
+Unclassified quadrants retain their grey fill, with opacity determined by
+the local test.
 
 All spatial maps show selected patches together in their original coordinates
 with a shared fill scale. Spatial maps use a fixed aspect ratio by default;

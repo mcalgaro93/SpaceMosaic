@@ -9,7 +9,12 @@ getMoranLocal.spe(
   assay_name = "residuals",
   patch_column = "patch",
   k = 10L,
-  verbose = TRUE
+  inference_method = c("none", "ols"),
+  alternative = c("two.sided", "greater", "less"),
+  p_adjust_method = "BH",
+  adjustment_scope = c("global", "patch", "gene"),
+  verbose = TRUE,
+  predictor_cols = NULL
 )
 }
 \arguments{
@@ -25,7 +30,27 @@ stored. Default \code{"patch"}.}
 not smaller than the number of observations, it is reduced to \code{n - 1} with
 a warning. Default 10.}
 
+\item{inference_method}{Inference method: \code{"none"} (default) returns only
+descriptive diagnostics; \code{"ols"} adds analytical local null moments and
+p-values from a normal approximation, conditional on the fitted design.}
+
+\item{alternative}{Direction of the local alternative: \code{"two.sided"}
+(default), \code{"greater"}, or \code{"less"}. Bilateral testing includes both
+concordant and discordant local associations.}
+
+\item{p_adjust_method}{Method passed to \code{\link[stats:p.adjust]{stats::p.adjust()}}, or \code{"none"}.
+Default \code{"BH"}. Adjustment covers valid cell-gene tests in this call.}
+
+\item{adjustment_scope}{Multiple-testing family: \code{"global"} (default) pools
+all cells and genes; \code{"patch"} adjusts separately per patch; \code{"gene"}
+adjusts separately per gene across its cells and patches.}
+
 \item{verbose}{Logical; report the workload and show progress over patches.}
+
+\item{predictor_cols}{Character vector naming the columns of \code{colData(spe)}
+used as predictors in the fitted regression, as in \code{\link[=patchDE.spe]{patchDE.spe()}}.
+Required for \code{inference_method = "ols"}; otherwise must be NULL. An empty
+character vector specifies an intercept-only model.}
 }
 \value{
 The cell-level data frame described in \code{\link[=getMoranLocal]{getMoranLocal()}}.
@@ -33,8 +58,8 @@ The cell-level data frame described in \code{\link[=getMoranLocal]{getMoranLocal
 }
 \description{
 Extract residuals, coordinates and patch assignments from a
-\code{SpatialExperiment} and call \code{\link[=getMoranLocal]{getMoranLocal()}}. No local significance
-tests are performed. Subset genes or complete patches before calling to
+\code{SpatialExperiment} and call \code{\link[=getMoranLocal]{getMoranLocal()}}. Optional OLS inference
+uses \code{predictor_cols} as in \code{\link[=patchDE.spe]{patchDE.spe()}}. Subset genes or complete patches to
 limit the cell-level output. Cell identifiers are taken from
 \code{colnames(spe)}.
 }

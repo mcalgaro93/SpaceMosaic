@@ -1,10 +1,10 @@
 #' Calculate global Moran's I for regression residuals
 #'
 #' Build a symmetric binary k-nearest-neighbor graph within each patch and
-#' calculate global Moran's I for the supplied residuals. Optionally, compare
-#' the observed statistic with random permutations to obtain an empirical
-#' p-value. A vector performs one calculation; a cells by genes matrix performs
-#' one calculation per gene and patch. Residuals may come from [patchDE()] with
+#' calculate global Moran's I for the supplied residuals. Optionally, obtain
+#' p-values using random permutations or an analytical OLS correction. A vector
+#' performs one calculation; a cells by genes matrix performs one calculation
+#' per gene and patch. Residuals may come from [patchDE()] with
 #' `return_residuals = TRUE`, from [hastyDE()], or from any other fitted model.
 #'
 #' Moran's I measures whether observations connected in the spatial graph tend
@@ -15,7 +15,10 @@
 #' spatial autocorrelation.
 #'
 #' Under random spatial arrangement, the finite-sample expectation is
-#' `-1 / (n - 1)`, where `n` is the number of cells in the patch. 
+#' `-1 / (n - 1)`, where `n` is the number of cells in the patch. This is
+#' the permutation reference, not generally the expectation for fitted
+#' regression residuals. For OLS inference, `expected` instead contains the
+#' model-corrected reference described below.
 #' For descriptive screening of positive autocorrelation in patches with at
 #' least 50 observations, values between the expectation and 0.1 often indicate
 #' little residual structure, values from 0.1 to 0.3 indicate weak structure,
@@ -25,7 +28,8 @@
 #' ranges are diagnostic guides, not inferential thresholds: interpretation
 #' also depends on patch geometry and the spatial weights graph.
 #'
-#' By default, `n_permutations = 0` calculates Moran's I descriptively and
+#' By default, `inference_method = "permutation"` with `n_permutations = 0`
+#' calculates Moran's I descriptively and
 #' returns missing raw and adjusted p-values. With a positive number of
 #' permutations, the observed statistic is compared with statistics obtained
 #' by randomly permuting the residuals while keeping the spatial graph fixed.
@@ -43,36 +47,83 @@
 #' @param k Number of nearest neighbors used to construct the graph. If `k` is
 #'   not smaller than the number of observations, it is reduced to `n - 1` with
 #'   a warning. Default 10.
+#' @param inference_method Inference method: `"permutation"` (default) retains the
+#'   descriptive/permutation calculation controlled by `n_permutations`;
+#'   `"ols"` uses analytical moments corrected for an OLS regression and
+#'   approximate normal p-values. Additional model types require their own
+#'   correction.
 #' @param n_permutations Non-negative integer giving the number of random
 #'   permutations used to calculate the empirical p-value. Use 0 for a
 #'   descriptive calculation without p-values. Default 0.
 #' @param alternative Direction of the alternative hypothesis: `"greater"`
 #'   tests for positive spatial autocorrelation, `"less"` for negative spatial
 #'   autocorrelation, and `"two.sided"` for either direction. Used only when
-#'   `n_permutations > 0`.
+#'   permutation or OLS inference is requested.
 #' @param p_adjust_method Method passed to [stats::p.adjust()] for multiple-test
 #'   correction. Use `"none"` to leave p-values unadjusted. This has no effect
-#'   when `n_permutations = 0`. Default `"BH"`.
+#'   when inference is not requested. Default `"BH"`.
 #' @param adjustment_scope Scope of the multiple-test correction: `"global"`
 #'   across every gene-patch test, `"patch"` separately within each patch, or
 #'   `"gene"` separately within each gene. Default `"global"`.
+#' @param df Data frame of predictors used for the fitted regression, with
+#'   rows aligned to `residuals`, as in [patchDE()]. Required for
+#'   `inference_method = "ols"`; otherwise must be NULL. Within each patch,
+#'   the model matrix is constructed with `~ .`, including an intercept.
+#'   Use the same predictor values, factor levels and contrasts as in the fit.
+#'   An empty data frame with one row per observation specifies an intercept-only
+#'   model. Rank-deficient designs use their effective rank.
 #' @param verbose Logical; show the number of gene-patch combinations, the
 #'   permutation workload, and a progress bar over patches. Default TRUE.
 #'
-#' @return A data frame with one row per gene and patch. It contains patch and
-#'   gene identifiers, number of cells, observed and expected Moran's I, raw and
-#'   adjusted empirical p-values, graph and permutation settings, and `status`.
-#'   Raw and adjusted p-values are `NA` when `n_permutations = 0`. A status of
-#'   `"ok"` indicates a completed calculation; non-testable inputs such as
-#'   constant or non-finite residuals return missing statistics with an
-#'   explanatory status rather than stopping the remaining calculations.
+#' @return A data frame with one row per gene and patch. Columns are ordered
+#'   as follows:
+#'   \describe{
+#'     \item{`patch`, `gene`, `n_cells`}{Identifiers and patch size.}
+#'     \item{`observed`, `expected`, `variance`}{Observed Moran's I and its null
+#'       expectation and variance. The variance is analytical for OLS and `NA`
+#'       for descriptive/permutation calculations.}
+#'     \item{`p_value`, `p_adjusted`, `status`}{Raw and adjusted p-values and
+#'       calculation status. P-values are `NA` in descriptive mode.}
+#'     \item{`inference_method`, `alternative`, `n_permutations`}{Inference
+#'       settings.}
+#'     \item{`k`, `effective_k`}{Requested and effective graph settings.}
+#'   }
+#'   A status of `"ok"` indicates a completed calculation; non-testable inputs
+#'   such as constant or non-finite residuals return missing statistics with
+#'   an explanatory status rather than stopping the remaining calculations.
 #'
 #' @details
 #' Write the residual vector within one gene and patch as `r` and its centered
 #' values as `z = r - mean(r)`. The spatial weights matrix `W` is symmetric and
-#' binary, with `S0 = sum(W)`. Global Moran's I is
+#' binary, with `S0 = sum(W)`. Descriptive and analytical OLS calculations
+#' process genes in blocks of 256 using sparse matrix multiplication.
+#' Permutation tests retain gene order and seeded reproducibility. Global
+#' Moran's I is
 #' \deqn{I_{\mathrm{global}} = \frac{n}{S_0}
 #'   \frac{\mathbf{z}^{\top} W\mathbf{z}}{\mathbf{z}^{\top}\mathbf{z}}.}
+#'
+#' For `inference_method = "ols"`, moments are calculated once per patch using the
+#' design matrix and spatial graph. They are exact under independent Gaussian
+#' errors of common variance, conditional on the design. Normal p-values are
+#' approximate. No permutations are performed and `n_permutations` must be zero. 
+#' The null expectation generally differs from `-1 / (n - 1)`: fitting the 
+#' regression induces dependence among residuals, even when the underlying 
+#' errors are independent. With design matrix \eqn{X}, effective rank \eqn{p}, 
+#' \eqn{\nu = n-p} and \eqn{P = I_n - X(X^\top X)^{-1}X^\top} (or the equivalent orthogonal
+#' projection for a rank-deficient design), the corrected expectation is
+#' \deqn{E_0[I \mid X] = \frac{n}{S_0}
+#'   \frac{\operatorname{tr}(PW)}{\nu}.}
+#' The corrected variance is
+#' \deqn{\operatorname{Var}_0(I \mid X) =
+#'   \left(\frac{n}{S_0}\right)^2 \frac{2}{\nu(\nu+2)}
+#'   \left[\operatorname{tr}(PWPW) -
+#'   \frac{\operatorname{tr}(PW)^2}{\nu}\right].}
+#' With an intercept-only model, the expectation reduces to `-1 / (n - 1)`.
+#' The returned `expected` column reports the expectation for the chosen inference 
+#' method. It is the reference used for the corresponding p-value.
+#'
+#' @references Cliff, A. D. and Ord, J. K. (1981). Spatial Processes. Pion,
+#'   p. 203.
 #'
 #' @seealso [getMoranLocal()] for cell-level lag and local Moran diagnostics.
 #'
@@ -86,13 +137,20 @@
 #' set.seed(1)
 #' getMoranGlobal(residuals, xy, k = 2, n_permutations = 19)
 #'
+#' # Supply the same predictor data frame used for fitting
+#' df <- data.frame(treatment = rep(0:1, 5))
+#' fit <- stats::lm(sin(1:10) ~ ., data = df)
+#' getMoranGlobal(fit$residuals, cbind(1:10, 0), k = 2,
+#'                inference_method = "ols", df = df)
+#'
 #' @export
 getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
+                      inference_method = c("permutation", "ols"),
                       n_permutations = 0L,
                       alternative = c("greater", "less", "two.sided"),
                       p_adjust_method = "BH",
                       adjustment_scope = c("global", "patch", "gene"),
-                      verbose = TRUE) {
+                      verbose = TRUE, df = NULL) {
   inputs <- .prepareMoranInputs(residuals, xy, patch, k, verbose)
   residuals <- inputs$residuals
   patch <- inputs$patch
@@ -106,6 +164,18 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
   }
   n_permutations <- as.integer(n_permutations)
 
+  inference_method <- match.arg(inference_method)
+  if (inference_method == "ols") {
+    if (n_permutations > 0L) {
+      stop("n_permutations must be 0 when inference_method = 'ols'.")
+    }
+    if (!is.data.frame(df) || nrow(df) != nrow(residuals)) {
+      stop("df must be a data frame with one row per observation.")
+    }
+  } else if (!is.null(df)) {
+    stop("df is only used when inference_method = 'ols'.")
+  }
+
   alternative <- match.arg(alternative)
   adjustment_scope <- match.arg(adjustment_scope)
   if (!is.character(p_adjust_method) || length(p_adjust_method) != 1L ||
@@ -113,7 +183,7 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
     stop("p_adjust_method must be 'none' or a method supported by p.adjust().")
   }
 
-  results <- vector("list", length(patch_names) * ncol(residuals))
+  results <- vector("list", length(patch_names))
   result_index <- 0L
 
   if (verbose) {
@@ -132,7 +202,9 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
       n_patches, patch_label, n_genes, gene_label,
       n_combinations, combination_label
     ))
-    if (n_permutations == 0L) {
+    if (inference_method == "ols") {
+      cli::cli_alert_info("Mode: analytical OLS inference.")
+    } else if (n_permutations == 0L) {
       cli::cli_alert_info("Mode: descriptive (no permutations).")
     } else {
       max_permuted <- as.double(n_combinations) * n_permutations
@@ -169,44 +241,34 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
       s0 <- NULL
     }
 
-    for (gene in colnames(residuals)) {
-      result_index <- result_index + 1L
-      values <- patch_residuals[, gene]
-      status <- "ok"
-      test_result <- NULL
+    # Prepare model-specific quantities once, shared by every gene in a patch.
+    ols <- if (inference_method == "ols" && n_cells >= 3L) {
+      design <- .moranOLSDesign(df[cell_index, , drop = FALSE])
+      .moranOLSMoments(W, design)
+    } else NULL
 
-      if (n_cells < 3L) {
-        status <- "fewer than three cells"
-      } else if (any(!is.finite(values))) {
-        status <- "non-finite residuals"
-      } else if (all(values == values[1L])) {
-        status <- "constant residuals"
-      } else {
-        test_result <- .moranPermutationTest(
-          x = values,
-          W = W,
-          n_permutations = n_permutations,
-          alternative = alternative,
-          s0 = s0
-        )
-      }
-
-      results[[result_index]] <- data.frame(
-        patch = patch_name,
-        gene = gene,
-        n_cells = n_cells,
-        observed = if (is.null(test_result)) NA_real_ else test_result$observed,
-        expected = if (is.null(test_result)) NA_real_ else test_result$expected,
-        p_value = if (is.null(test_result)) NA_real_ else test_result$p_value,
-        p_adjusted = NA_real_,
-        k = k,
-        effective_k = effective_k,
-        n_permutations = n_permutations,
-        alternative = alternative,
-        status = status,
-        stringsAsFactors = FALSE
-      )
-    }
+    statistics <- .moranBlockStats(
+      patch_residuals, W, ols = ols,
+      n_permutations = n_permutations, alternative = alternative, s0 = s0
+    )
+    result_index <- result_index + 1L
+    results[[result_index]] <- data.frame(
+      patch = patch_name,
+      gene = colnames(residuals),
+      n_cells = n_cells,
+      observed = statistics$observed,
+      expected = statistics$expected,
+      variance = statistics$variance,
+      p_value = statistics$p_value,
+      p_adjusted = NA_real_,
+      status = statistics$status,
+      inference_method = inference_method,
+      alternative = alternative,
+      n_permutations = n_permutations,
+      k = k,
+      effective_k = effective_k,
+      stringsAsFactors = FALSE
+    )
 
     if (verbose) cli::cli_progress_update()
   }
@@ -250,8 +312,8 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
     patch = patch,
     gene = gene
   )
-  for (group in unique(groups)) {
-    use <- groups == group & !is.na(p)
+  for (group in unique(groups[!is.na(groups)])) {
+    use <- !is.na(groups) & groups == group & !is.na(p)
     adjusted[use] <- stats::p.adjust(p[use], method = method)
   }
   adjusted

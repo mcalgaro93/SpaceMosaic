@@ -3,13 +3,37 @@
 #' Build the same symmetric binary within-patch k-nearest-neighbor graphs as
 #' [getMoranGlobal()] and return cell-level quantities for Moran scatterplots
 #' and spatial maps. A vector describes one gene; a cells by genes matrix
-#' describes multiple genes. This function is descriptive: it does not perform
-#' local significance tests or classify cells as significant spatial clusters.
+#' describes multiple genes. By default the calculation is descriptive;
+#' analytical OLS inference can be requested explicitly.
 #'
 #' @inheritParams getMoranGlobal
+#' @param inference_method Inference method: `"none"` (default) returns only
+#'   descriptive diagnostics; `"ols"` adds analytical local null moments and
+#'   p-values from a normal approximation, conditional on the fitted design.
+#' @param alternative Direction of the local alternative: `"two.sided"`
+#'   (default), `"greater"`, or `"less"`. Bilateral testing includes both
+#'   concordant and discordant local associations.
+#' @param p_adjust_method Method passed to [stats::p.adjust()], or `"none"`.
+#'   Default `"BH"`. Adjustment covers valid cell-gene tests in this call.
+#' @param adjustment_scope Multiple-testing family: `"global"` (default) pools
+#'   all cells and genes; `"patch"` adjusts separately per patch; `"gene"`
+#'   adjusts separately per gene across its cells and patches.
 #' @param verbose Logical; report the workload and show progress over patches.
 #'
 #' @details
+#' With `inference_method = "ols"`, supply the same predictor data frame `df`
+#' used in [patchDE()]. A model matrix with an intercept is reconstructed per
+#' patch. Null moments are exact for independent Gaussian errors with common
+#' variance, conditional on that design.
+#'
+#' For the unscaled `local_i`, let X be the design matrix, P = I - QQ' the
+#' residual projection, and Q an orthonormal basis of the columns of X.
+#' With nu = n - rank(X), define a = diag(P), b = diag(PW), c = diag(WPW).
+#' The null expectation is n*b/nu and variance is
+#' n^2/(nu*(nu+2)) * (a*c + (1-2/nu)*b^2).
+#' Multiply expectation by n/S0 and variance by (n/S0)^2 to obtain moments
+#' of `local_i_scaled`; its z-scores and p-values are unchanged.
+#'
 #' Within each gene and patch, write the residual vector as `r` and its
 #' centered values as `z = r - mean(r)`, exactly as in [getMoranGlobal()].
 #' Let `W` be the symmetric binary spatial weights matrix, `S0 = sum(W)` and
@@ -60,7 +84,16 @@
 #'   numbers as character strings), `patch`, `gene`, `x`, `y`, `n_cells`,
 #'   `residual`, `residual_centered`, `lag_centered`, `lag_scaled`, `local_i`,
 #'   `local_i_scaled`, `quadrant`, `k`, `effective_k`, `complete_graph`,
-#'   and `status`.
+#'   and `status`. Additional columns are `expected`, `variance`, `z_score`,
+#'   `p_value`, `p_adjusted`, `inference_status`, `inference_method` and
+#'   `alternative`. Moments refer to `local_i`, not `local_i_scaled`.
+#'   With no inference, moments and p-values are NA and `inference_status` is
+#'   `"not requested"`. With OLS, it is `"ok"` for tested cells or explains
+#'   unavailable tests (zero null variance, no residual degrees of freedom,
+#'   residuals incompatible with the design, or an invalid descriptive input).
+#'   `status` remains the descriptive status, so inference failures do not
+#'   prevent plotting valid local statistics. Variances depend only on the
+#'   design and graph and may be returned even for invalid residual vectors.
 #'
 #'   Unassigned cells are retained with status `"unassigned cell"`. Patch-gene
 #'   combinations with fewer than three cells, non-finite residuals or constant
@@ -82,9 +115,17 @@
 #' plot(local$residual_centered, local$lag_scaled,
 #'      xlab = "Centered residual", ylab = "Globally scaled spatial lag")
 #' abline(a = 0, b = global$observed)
+#' df <- data.frame(x = 1:12)
+#' fit <- stats::lm(sin(1:12) ~ ., data = df)
+#' getMoranLocal(fit$residuals, cbind(1:12, 0), k = 2,
+#'               inference_method = "ols", df = df, verbose = FALSE)
 #' @export
 getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
-                          verbose = TRUE) {
+                          inference_method = c("none", "ols"),
+                          alternative = c("two.sided", "greater", "less"),
+                          p_adjust_method = "BH",
+                          adjustment_scope = c("global", "patch", "gene"),
+                          verbose = TRUE, df = NULL) {
   # Preserve vector names before the shared preparation converts to a matrix.
   cell_ids <- if (is.null(dim(residuals))) names(residuals) else rownames(residuals)
   inputs <- .prepareMoranInputs(residuals, xy, patch, k, verbose)
@@ -95,6 +136,21 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
   if (is.null(cell_ids)) cell_ids <- rownames(xy)
   if (is.null(cell_ids)) cell_ids <- as.character(seq_len(n))
 
+  inference_method <- match.arg(inference_method)
+  alternative <- match.arg(alternative)
+  adjustment_scope <- match.arg(adjustment_scope)
+  if (!is.character(p_adjust_method) || length(p_adjust_method) != 1L ||
+      !p_adjust_method %in% c("none", stats::p.adjust.methods)) {
+    stop("p_adjust_method must be 'none' or a method supported by p.adjust().")
+  }
+  if (inference_method == "ols") {
+    if (!is.data.frame(df) || nrow(df) != n) {
+      stop("df must be a data frame with one row per observation.")
+    }
+  } else if (!is.null(df)) {
+    stop("df is only used when inference_method = 'ols'.")
+  }
+
   patch_names <- inputs$patch_names
   if (anyNA(patch)) patch_names <- c(patch_names, NA_character_)
   results <- vector("list", length(patch_names) * ncol(residuals))
@@ -102,10 +158,13 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
 
   if (verbose) {
     cli::cli_alert_info(sprintf(
-      "getMoranLocal: %d cells x %d genes = %s cell-gene rows (no local tests).",
+      "getMoranLocal: %d cells x %d genes = %s cell-gene rows.",
       n, ncol(residuals),
       format(as.double(n) * ncol(residuals), big.mark = ",", trim = TRUE)
     ))
+    cli::cli_alert_info(if (inference_method == "ols") {
+      "Mode: analytical OLS inference (normal approximation)."
+    } else "Mode: descriptive (no local tests).")
     cli::cli_progress_bar("Local Moran diagnostics", total = length(patch_names))
   }
 
@@ -122,6 +181,11 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
       s0 <- sum(W)
       complete_graph <- s0 == as.double(n_cells) * (n_cells - 1L)
     }
+
+    # One vector of null moments per patch, reused across genes.
+    ols <- if (inference_method == "ols" && !is.null(W)) {
+      .moranLocalOLSMoments(W, .moranOLSDesign(df[cell_index, , drop = FALSE]))
+    } else NULL
 
     for (gene_index in seq_len(ncol(residuals))) {
       values <- residuals[cell_index, gene_index]
@@ -152,6 +216,33 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
         quadrant[z < 0 & lag_centered > 0] <- "Low-High"
       }
 
+      expected <- z_score <- p_value <- rep(NA_real_, n_cells)
+      variance <- if (is.null(ols)) rep(NA_real_, n_cells) else ols$variance
+      inference_status <- rep("not requested", n_cells)
+      if (inference_method == "ols") {
+        inference_status[] <- status
+        if (status == "ok") {
+          expected <- ols$expected
+          if (ols$df <= 0L) {
+            inference_status[] <- "no residual degrees of freedom"
+          } else if (sqrt(sum(crossprod(ols$Q, values)^2)) >
+                     1e-7 * sqrt(sum(values^2))) {
+            inference_status[] <- "residuals incompatible with design"
+          } else {
+            inference_status[variance == 0] <- "zero null variance"
+            testable <- inference_status == "ok"
+            z_score[testable] <- (local_i[testable] - expected[testable]) /
+              sqrt(variance[testable])
+            p_value[testable] <- switch(
+              alternative,
+              greater = stats::pnorm(z_score[testable], lower.tail = FALSE),
+              less = stats::pnorm(z_score[testable]),
+              two.sided = 2 * stats::pnorm(abs(z_score[testable]), lower.tail = FALSE)
+            )
+          }
+        }
+      }
+
       result_index <- result_index + 1L
       results[[result_index]] <- data.frame(
         cell_index = cell_index, cell_id = cell_ids[cell_index],
@@ -160,9 +251,12 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
         n_cells = if (unassigned) NA_integer_ else n_cells,
         residual = values, residual_centered = z, lag_centered = lag_centered,
         lag_scaled = lag_scaled, local_i = local_i, local_i_scaled = local_i_scaled,
-        quadrant = quadrant,
+        quadrant = quadrant, expected = expected, variance = variance,
+        z_score = z_score, p_value = p_value, p_adjusted = NA_real_,
+        status = status, inference_status = inference_status,
+        inference_method = inference_method, alternative = alternative,
         k = k, effective_k = effective_k, complete_graph = complete_graph,
-        status = status, stringsAsFactors = FALSE
+        stringsAsFactors = FALSE
       )
     }
     if (verbose) cli::cli_progress_update()
@@ -172,5 +266,7 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
   out <- do.call(rbind, results)
   out <- out[order(match(out$gene, colnames(residuals)), out$cell_index), ]
   rownames(out) <- NULL
+  out$p_adjusted <- .adjustMoranPValues(out$p_value, patch = out$patch,
+    gene = out$gene, method = p_adjust_method, scope = adjustment_scope)
   out
 }

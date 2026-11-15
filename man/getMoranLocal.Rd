@@ -4,7 +4,18 @@
 \alias{getMoranLocal}
 \title{Calculate local Moran diagnostics for regression residuals}
 \usage{
-getMoranLocal(residuals, xy, patch = NULL, k = 10L, verbose = TRUE)
+getMoranLocal(
+  residuals,
+  xy,
+  patch = NULL,
+  k = 10L,
+  inference_method = c("none", "ols"),
+  alternative = c("two.sided", "greater", "less"),
+  p_adjust_method = "BH",
+  adjustment_scope = c("global", "patch", "gene"),
+  verbose = TRUE,
+  df = NULL
+)
 }
 \arguments{
 \item{residuals}{Numeric vector with one residual per observation, or a
@@ -21,7 +32,30 @@ treats all observations as a single patch named \code{"all"}.}
 not smaller than the number of observations, it is reduced to \code{n - 1} with
 a warning. Default 10.}
 
+\item{inference_method}{Inference method: \code{"none"} (default) returns only
+descriptive diagnostics; \code{"ols"} adds analytical local null moments and
+p-values from a normal approximation, conditional on the fitted design.}
+
+\item{alternative}{Direction of the local alternative: \code{"two.sided"}
+(default), \code{"greater"}, or \code{"less"}. Bilateral testing includes both
+concordant and discordant local associations.}
+
+\item{p_adjust_method}{Method passed to \code{\link[stats:p.adjust]{stats::p.adjust()}}, or \code{"none"}.
+Default \code{"BH"}. Adjustment covers valid cell-gene tests in this call.}
+
+\item{adjustment_scope}{Multiple-testing family: \code{"global"} (default) pools
+all cells and genes; \code{"patch"} adjusts separately per patch; \code{"gene"}
+adjusts separately per gene across its cells and patches.}
+
 \item{verbose}{Logical; report the workload and show progress over patches.}
+
+\item{df}{Data frame of predictors used for the fitted regression, with
+rows aligned to \code{residuals}, as in \code{\link[=patchDE]{patchDE()}}. Required for
+\code{inference_method = "ols"}; otherwise must be NULL. Within each patch,
+the model matrix is constructed with \code{~ .}, including an intercept.
+Use the same predictor values, factor levels and contrasts as in the fit.
+An empty data frame with one row per observation specifies an intercept-only
+model. Rank-deficient designs use their effective rank.}
 }
 \value{
 A data frame with one row per input cell and gene, ordered by gene
@@ -30,7 +64,16 @@ number), \code{cell_id} (residual row names, coordinate row names, or input row
 numbers as character strings), \code{patch}, \code{gene}, \code{x}, \code{y}, \code{n_cells},
 \code{residual}, \code{residual_centered}, \code{lag_centered}, \code{lag_scaled}, \code{local_i},
 \code{local_i_scaled}, \code{quadrant}, \code{k}, \code{effective_k}, \code{complete_graph},
-and \code{status}.
+and \code{status}. Additional columns are \code{expected}, \code{variance}, \code{z_score},
+\code{p_value}, \code{p_adjusted}, \code{inference_status}, \code{inference_method} and
+\code{alternative}. Moments refer to \code{local_i}, not \code{local_i_scaled}.
+With no inference, moments and p-values are NA and \code{inference_status} is
+\code{"not requested"}. With OLS, it is \code{"ok"} for tested cells or explains
+unavailable tests (zero null variance, no residual degrees of freedom,
+residuals incompatible with the design, or an invalid descriptive input).
+\code{status} remains the descriptive status, so inference failures do not
+prevent plotting valid local statistics. Variances depend only on the
+design and graph and may be returned even for invalid residual vectors.
 
 Unassigned cells are retained with status \code{"unassigned cell"}. Patch-gene
 combinations with fewer than three cells, non-finite residuals or constant
@@ -43,10 +86,23 @@ rather than dropping individual cells and changing its graph.
 Build the same symmetric binary within-patch k-nearest-neighbor graphs as
 \code{\link[=getMoranGlobal]{getMoranGlobal()}} and return cell-level quantities for Moran scatterplots
 and spatial maps. A vector describes one gene; a cells by genes matrix
-describes multiple genes. This function is descriptive: it does not perform
-local significance tests or classify cells as significant spatial clusters.
+describes multiple genes. By default the calculation is descriptive;
+analytical OLS inference can be requested explicitly.
 }
 \details{
+With \code{inference_method = "ols"}, supply the same predictor data frame \code{df}
+used in \code{\link[=patchDE]{patchDE()}}. A model matrix with an intercept is reconstructed per
+patch. Null moments are exact for independent Gaussian errors with common
+variance, conditional on that design.
+
+For the unscaled \code{local_i}, let X be the design matrix, P = I - QQ' the
+residual projection, and Q an orthonormal basis of the columns of X.
+With nu = n - rank(X), define a = diag(P), b = diag(PW), c = diag(WPW).
+The null expectation is n\emph{b/nu and variance is
+n^2/(nu}(nu+2)) * (a*c + (1-2/nu)*b^2).
+Multiply expectation by n/S0 and variance by (n/S0)^2 to obtain moments
+of \code{local_i_scaled}; its z-scores and p-values are unchanged.
+
 Within each gene and patch, write the residual vector as \code{r} and its
 centered values as \code{z = r - mean(r)}, exactly as in \code{\link[=getMoranGlobal]{getMoranGlobal()}}.
 Let \code{W} be the symmetric binary spatial weights matrix, \code{S0 = sum(W)} and
@@ -102,6 +158,10 @@ global$observed
 plot(local$residual_centered, local$lag_scaled,
      xlab = "Centered residual", ylab = "Globally scaled spatial lag")
 abline(a = 0, b = global$observed)
+df <- data.frame(x = 1:12)
+fit <- stats::lm(sin(1:12) ~ ., data = df)
+getMoranLocal(fit$residuals, cbind(1:12, 0), k = 2,
+              inference_method = "ols", df = df, verbose = FALSE)
 }
 \seealso{
 \code{\link[=getMoranGlobal]{getMoranGlobal()}}, \code{\link[=plotMoranResiduals]{plotMoranResiduals()}}, \code{\link[=plotMoranLocal]{plotMoranLocal()}}, \code{\link[=plotMoranQuadrants]{plotMoranQuadrants()}},
