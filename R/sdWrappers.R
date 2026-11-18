@@ -1,21 +1,24 @@
 # Internal helpers -----------------------------------------------------------
 
-# spatialdataR is only suggested: require it when a function needs it, and
-# check that `sd`, if given, is a SpatialData object with tables.
-# spatialdataR::table() returns NULL rather than failing when `sd` has none.
-.require_spatialdataR <- function(sd = NULL) {
+# spatialdataR is only suggested: require it when a function needs it.
+.require_spatialdataR <- function() {
     if (!requireNamespace("spatialdataR", quietly = TRUE)) {
         msg <- paste("The 'spatialdataR' package is required to use this function.",
                      "Please install it with 'BiocManager::install(\"spatialdataR\")'.")
         cli::cli_abort(c("x" = msg))
     }
-    if (!is.null(sd)) {
-        if (!methods::is(sd, "SpatialData")) {
-            stop("`sd` must be a SpatialData object.")
-        }
-        if (length(spatialdataR::tables(sd)) == 0) {
-            stop("`sd` has no tables.")
-        }
+    invisible(TRUE)
+}
+
+# Check that `sd` is a SpatialData object with at least one table, and fail
+# otherwise: the wrappers need a table, and spatialdataR::table() would
+# silently return NULL instead of erroring.
+.check_sd <- function(sd) {
+    if (!methods::is(sd, "SpatialData")) {
+        stop("`sd` must be a SpatialData object.")
+    }
+    if (length(spatialdataR::tables(sd)) == 0) {
+        stop("`sd` has no tables.")
     }
     invisible(TRUE)
 }
@@ -259,7 +262,8 @@
 embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NULL,
                                       name = "Z", table = 1) {
 
-    .require_spatialdataR(sd)
+    .require_spatialdataR()
+    .check_sd(sd)
     sce <- spatialdataR::table(sd, table)
 
     if (!embedding %in% reducedDimNames(sce)) {
@@ -410,7 +414,8 @@ getPatches.sd <- function(sd, X, npatches,
                            table = 1,
                            verbose = TRUE) {
 
-    .require_spatialdataR(sd)
+    .require_spatialdataR()
+    .check_sd(sd)
     sce <- spatialdataR::table(sd, table)
     xy <- .sdCoords(sd, sce)
 
@@ -638,7 +643,8 @@ patchDE.sd <- function(
     verbose = TRUE
 ) {
 
-    .require_spatialdataR(sd)
+    .require_spatialdataR()
+    .check_sd(sd)
     method <- match.arg(method)
 
     sce <- spatialdataR::table(sd, table)
@@ -848,7 +854,8 @@ patchMetaAnalysis.sd <- function(
     patch_table = "patches"
 ) {
 
-    .require_spatialdataR(sd)
+    .require_spatialdataR()
+    .check_sd(sd)
     patch_sce <- spatialdataR::table(sd, patch_table)
     de_info <- S4Vectors::metadata(patch_sce)$SpaceMosaic$patchDE
     if (is.null(de_info)) {
@@ -1025,7 +1032,8 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
                          table = 1,
                          patch_table = "patches") {
 
-    .require_spatialdataR(sd)
+    .require_spatialdataR()
+    .check_sd(sd)
     sce <- spatialdataR::table(sd, table)
     # Stored in the metadata, so keep the name rather than an index.
     if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
