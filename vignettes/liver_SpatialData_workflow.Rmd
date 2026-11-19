@@ -486,61 +486,7 @@ from the portal tract, which is what transcripts from neighboring portal cells
 captured by nuclear segmentation would produce. Before reading such genes as
 hepatocyte zonation, rule out this kind of spillover.
 
-## Is the gradient modulated by the microenvironment?
 
-$W$ lets us ask whether the strength of the zonation gradient depends on the
-surroundings of a patch. Here we relate the posterior estimate of the
-*Cyp2e1* slope to the average fraction of LSEC Central cells (a pericentral
-niche) and of cholangiocytes, fibroblasts and immune cells (a portal niche)
-in the 50-cell neighborhoods of each patch.
-
-```{r w-modulation}
-W <- reducedDim(patches, "W")
-gene <- "Cyp2e1"
-wdf <- data.frame(
-  patch = colnames(patches),
-  est = est[gene, ],
-  lsec_central = W[, "k50LSEC Central"],
-  portal_niche = rowSums(W[, paste0("k50", c(
-    "Cholangiocytes", "Fibroblast", "B cells", "Other immunecells"
-  ))])
-)
-
-ggplot(wdf, aes(lsec_central, est, color = portal_niche)) +
-  geom_point(size = 3) +
-  scale_color_viridis_c() +
-  theme_minimal() +
-  labs(
-    title = paste(gene, "gradient by patch context"),
-    x = "LSEC Central fraction in neighborhood (W)",
-    y = "Posterior slope on log1p(distance)",
-    color = "Portal niche\nfraction (W)"
-  )
-```
-
-The posterior slopes fall into two groups of patches, but neither group is
-well explained by the composition of the neighborhood: patches with strong
-and weak gradients share similar LSEC Central and portal-niche fractions. In
-this section, the *Cyp2e1* gradient therefore looks like a shared property of
-the lobules rather than one modulated by the local microenvironment. The
-slope also depends on how much of the portal-to-central axis a patch spans: a
-patch far from any portal tract only samples the pericentral end, where the
-gradient may flatten. Compare candidate patches with the mean and the
-within-patch range of $X$ (`x_sd` in the patch table) before interpreting
-differences between patches biologically.
-
-The subgroup summary stored by `patchMetaAnalysis.sd()` reports, for each
-gene, the subgroup of patches sharing a positive (`subgroup_id = 1`) or
-negative (`-1`) effect, its size and mean effect, and how the average
-`dist_portal` of its patches compares with the rest (the `cellmeta_cols`
-column). The periportal markers are negative in all patches; *Sds* is
-negative in only about half of them, a candidate for a zonation pattern that
-differs among lobules.
-
-```{r subgroups}
-subgroups <- metadata(patches)$SpaceMosaic$subgroups_summary
-subgroups[subgroups$gene %in% markers$gene, ]
-```
 
 ## Spatial validation
 
