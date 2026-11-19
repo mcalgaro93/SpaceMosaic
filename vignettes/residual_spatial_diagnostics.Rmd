@@ -1966,6 +1966,828 @@ decreases as the number of patches increases. This is compatible with
 smaller-patch regressions absorbing broader spatial structure, although changes
 in the graph and test power may also contribute.
 
+# Moran's I and effect size
+
+Here, we investigate the relationship between the estimated association of 
+immune cell proximity with gene expression and the spatial autocorrelation 
+remaining in the model residuals, quantified by Moran’s I.
+
+Then, we explore whether adding covariates that describe the spatial context, 
+such as distance to biological structures, reduces residual spatial 
+autocorrelation and changes the estimated association between immune cell 
+proximity and gene expression.
+
+Finally, we examine how these relationships varies across different patch sizes 
+and neighborhood sizes.
+
+## Comparing effect size and residual spatial autocorrelation
+
+First we extract all the relevant information from DE results 
+(i.e., effect size estimates and p-values) and join it with the Moran's I 
+results.
+
+```{r}
+# Extract effect size estimates and p-values from DE results
+est_values <- as.data.frame.table(de_res$de$X$ests, responseName = "estimates") |>
+    dplyr::rename(gene = Var1, patch = Var2)
+p_values <- as.data.frame.table(de_res$de$X$pvals, responseName = "p_value_est") |>
+    dplyr::rename(gene = Var1, patch = Var2)
+stats <- dplyr::left_join(est_values, p_values, by = c("gene", "patch")) |>
+    dplyr::mutate(p_adjusted_est = p.adjust(p_value_est, method = "BH"))
+# Join Moran's I results with DE results for each patch-gene pair
+moran_res_ok_stats <- moran_res_ok |> 
+    dplyr::left_join(stats, by = c("gene", "patch"))
+```
+
+In \@ref(fig:volcano-plot), we visualize the relationship between effect size
+estimates and BH-adjusted p-values for the association between immune cell
+proximity and gene expression. Each point represents a patch-gene pair, colored
+by the magnitude of residual spatial autocorrelation (Delta I). Significant
+associations are above the dashed lines, and patch-gene pairs with significant
+residual spatial autocorrelation (BH-adjusted p < 0.05) are outlined in black. 
+
+```{r volcano-plot, fig.cap="Volcano plot of effect size estimates and BH-adjusted p-values for the association between immune cell proximity and gene expression. Each point represents a patch-gene pair, colored by the magnitude of residual spatial autocorrelation (Delta I). Significant associations are above the dashed lines, patch-gene pairs with signfificant residual spatial autocorrelation (BH-adjusted p < 0.05) are outlined in black.", fig.width=12, fig.height=8}
+#| fig-width: 12
+#| fig-height: 8
+ggplot(moran_res_ok_stats, aes(x = estimates, y = -log10(p_adjusted_est))) +
+    geom_point(aes(fill = delta_i, color = p_adjusted < 0.05), shape = 21, size = 3) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+    annotate(geom = "text", label = "p-adjusted < 0.05", x = 2, y = -log10(0.05), size = 3, color = "black", vjust = -0.5) +
+    annotate(geom = "text", label = "Not Significant", x = 2, y = -log10(0.05), size = 3, color = "black", vjust = 1.5) +
+    ggrepel::geom_text_repel(
+        data = dplyr::filter(moran_res_ok_stats, p_adjusted_est < 0.05),
+        aes(label = paste0(gene, " - ", patch), color = p_adjusted < 0.05), size = 3, max.overlaps = 20
+    ) +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+    scale_color_manual(values = c("FALSE" = "grey50", "TRUE" = "black")) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = "Estimate (effect size)", y = "-log10(BH-adjusted p-value)",
+        color = expression(Delta * I > 0 (Adj.p < 0.05)), fill = expression(Delta * I)
+    )
+```
+
+To better characterize the significantly associated patch-gene pairs with 
+significant residual spatial autocorrelation, we can examine the relationship 
+between BH-adjusted p-values for both effect size estimates and residual spatial autocorrelation (Delta I). 
+In \@ref(fig:pp-plot), each point represents a patch-gene pair, colored by the 
+sign of the effect size estimate. 
+
+```{r pp-plot, fig.cap="Scatter plot of BH-adjusted p-values for effect size estimates and residual spatial autocorrelation (Delta I). Each point represents a patch-gene pair, colored by the sign of the effect size estimate. Patch-gene pairs with significant associations and significant residual spatial autocorrelation are in the top right quadrant. Significant associations without residual spatial autocorrelation are in the top left quadrant. Not significant associations with residual spatial autocorrelation are in the bottom right quadrant. Not significant association without residual spatial autocorrelation are in the bottom left quadrant.", fig.width=15, fig.height=6}
+#| fig-width: 15
+#| fig-height: 6
+ggplot(moran_res_ok_stats, aes(x = -log10(p_adjusted), y = -log10(p_adjusted_est))) +
+    geom_point(aes(color = ifelse(estimates > 0, "Positive", "Negative")), size = 3, alpha = 0.5) +
+    ggrepel::geom_text_repel(
+        data = dplyr::filter(moran_res_ok_stats, p_adjusted_est < 0.05) |> 
+            dplyr::arrange(p_adjusted_est),
+        aes(label = paste0(gene, " - ", patch)), size = 3, max.overlaps = 20
+    ) +
+    ggrepel::geom_text_repel(
+        data = dplyr::filter(moran_res_ok_stats, p_adjusted < 0.05) |> 
+            dplyr::arrange(p_adjusted) |>
+            dplyr::slice_head(n = 20),
+        aes(label = paste0(gene, " - ", patch)), size = 3, max.overlaps = 20
+    ) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+    annotate(geom = "text", label = "Significant effect size", x = 35, y = -log10(0.05), size = 3, color = "black", vjust = -0.5) +
+    annotate(geom = "text", label = "Significant Delta I", x = -log10(0.05), y = 4, size = 3, color = "black", vjust = 1.5, angle = 90) +
+    geom_vline(xintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+    scale_color_manual(values = c("Positive" = "red", "Negative" = "blue"), name = "Effect") +
+    labs(x = "-log10(BH-adjusted p-value for Delta I)", y = "-log10(BH-adjusted p-value for effect size)") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+```
+
+Patch-gene pairs with significant associations and significant residual spatial 
+autocorrelation are in the top right quadrant. For these pairs, the effect size 
+estimate may be confounded by spatial structure (False positives). On the other 
+hand, patch-gene pairs without a significant effect size estimate but with 
+significant residual spatial autocorrelation are in the bottom right quadrant. 
+For these pairs, the effect size estimate may be attenuated by spatial structure 
+(False negatives).
+
+## Gene overview in a region of interest
+
+*Cldn4* is a protein-coding gene that encodes a tight junction protein regulating 
+ion and solute movement between epithelial cells. It is predominantly expressed 
+in the luminal surface epithelium rather than the crypt base.
+
+As pointed out in \@ref(fig:volcano-plot), *Cldn4* has a negative association 
+with immune cell proximity in patch 76, and the residuals of this patch-gene 
+pair have significant spatial autocorrelation.
+
+```{r gene-patch-overview, fig.width=12, fig.height=8, fig.cap="Spatial distribution of Cldn4 expression and immune cell proximity in patch 76. Panel A shows the spatial distribution of Cldn4 log-expression. Panel B shows the X value of each cell (i.e., the number of immune cells in the 100-nearest neighbors of the cell), immune cells colored in green. Panel C shows the residuals spatial correlation with cells colored by local Moran's I quandrants and patches having significant residual spatial autocorrelation outlined in solid black and non-significant patches outlined in dotted black. The Delta I value for each patch is shown at its centroid. Panel D shows the relationship between Cldn4 expression and immune cell proximity (X) for patch 76 and its sorroundings. Patches with significant associations are outlined in solid black and non-significant patches are outlined in dotted black."}
+# 1. Parameters -------------------------------------------------------------
+gene_of_interest <- "Cldn4"
+patch_of_interest <- 76
+expression_assay <- "counts"
+local_k <- 10
+significance_level <- 0.05
+zoom_margin_x <- c(-100, 100)
+zoom_margin_y <- c(-100, 100)
+
+cell_point_size <- 3
+immune_point_size <- 2
+background_point_size <- 0.5
+immune_color <- "green4"
+fibroblast_color <- "brown"
+quadrant_colors <- c(
+    "High-High" = "#D73027", "Low-Low" = "#4575B4",
+    "High-Low" = "#FDAE61", "Low-High" = "#66C2A5"
+)
+significance_labels <- c(
+    "FALSE" = "Not significant / not tested", "TRUE" = "Significant"
+)
+significance_title <- paste0("BH-adjusted p < ", significance_level)
+
+# 2. Data and annotations ---------------------------------------------------
+stopifnot(
+    gene_of_interest %in% rownames(spe),
+    gene_of_interest %in% colnames(de_res$residuals)
+)
+
+# All three columns follow the same cell order as spe.
+focus_cells <- data.frame(
+    spatialCoords(spe),
+    cell_type = as.character(spe$tier1),
+    expression = as.numeric(assay(spe, expression_assay)[gene_of_interest, ]),
+    immune_neighbors = as.numeric(X)
+)
+focus_epithelial <- focus_cells[use, , drop = FALSE]
+focus_immune <- focus_cells |>
+    dplyr::filter(cell_type == "Immune")
+focus_fibroblast <- focus_cells |>
+    dplyr::filter(cell_type == "Fibroblast")
+
+# Keep the original adjustment families and use distinct names for both tests.
+focus_patch_data <- moran_res_ok |>
+    dplyr::filter(gene == gene_of_interest) |>
+    dplyr::transmute(
+        patch = as.character(patch), delta_i,
+        moran_p_adjusted = p_adjusted
+    ) |>
+    dplyr::full_join(
+        stats |>
+            dplyr::filter(gene == gene_of_interest) |>
+            dplyr::transmute(
+                patch = as.character(patch), estimates,
+                model_p_adjusted = p_adjusted_est
+            ),
+        by = "patch"
+    ) |>
+    dplyr::mutate(
+        moran_significant = !is.na(moran_p_adjusted) &
+            moran_p_adjusted < significance_level,
+        model_significant = !is.na(model_p_adjusted) &
+            model_p_adjusted < significance_level
+    )
+
+focus_polygons <- getPatchPolys(
+    xy = spatialCoords(spe)[use, , drop = FALSE],
+    patch = patches,
+    patch_data = focus_patch_data
+) |>
+    dplyr::mutate(
+        moran_significant = dplyr::coalesce(moran_significant, FALSE),
+        model_significant = dplyr::coalesce(model_significant, FALSE)
+    )
+
+focus_polygon <- focus_polygons |>
+    dplyr::filter(patch == as.character(patch_of_interest))
+if (nrow(focus_polygon) == 0L) {
+    stop("The selected patch has no polygon. Check patch_of_interest.")
+}
+focus_xlim <- range(focus_polygon$x) + zoom_margin_x
+focus_ylim <- range(focus_polygon$y) + zoom_margin_y
+
+focus_local <- getMoranLocal(
+    residuals = de_res$residuals[, gene_of_interest, drop = FALSE],
+    xy = spatialCoords(spe)[use, , drop = FALSE],
+    patch = patches,
+    k = local_k,
+    inference_method = "ols",
+    df = de_predictors,
+    p_adjust_method = "BH",
+    adjustment_scope = "global",
+    verbose = TRUE
+) |>
+    dplyr::mutate(
+        local_significant = !is.na(p_adjusted) &
+            p_adjusted < significance_level
+    )
+
+focus_centroids <- focus_polygons |>
+    dplyr::group_by(patch) |>
+    dplyr::summarise(x = mean(x), y = mean(y), .groups = "drop") |>
+    dplyr::left_join(
+        dplyr::select(focus_patch_data, patch, delta_i), by = "patch"
+    )
+
+# Shared map elements; these do not modify coords or poly_df used elsewhere.
+focus_base <- ggplot() +
+    geom_point(
+        data = focus_cells, aes(x = x, y = y),
+        size = background_point_size, color = "grey80"
+    ) +
+    coord_fixed(xlim = focus_xlim, ylim = focus_ylim) +
+    theme_void() +
+    theme(legend.position = "right")
+
+focus_immune_layer <- geom_point(
+    data = focus_immune, aes(x = x, y = y),
+    color = immune_color, size = immune_point_size
+)
+focus_fibroblast_layer <- geom_point(
+    data = focus_fibroblast, aes(x = x, y = y),
+    color = fibroblast_color, size = immune_point_size
+)
+focus_outline <- geom_polygon(
+    data = focus_polygons, aes(x = x, y = y, group = patch),
+    fill = NA, color = "black", linewidth = 0.5
+)
+focus_line_guide <- guides(
+    linetype = guide_legend(
+        override.aes = list(fill = "white", color = "black", linewidth = 1)
+    )
+)
+
+# 3. Plots -----------------------------------------------------------------
+p_expression <- focus_base +
+    geom_point(
+        data = focus_epithelial,
+        aes(x = x, y = y, fill = log1p(expression)),
+        size = cell_point_size, shape = 21
+    ) +
+    # focus_immune_layer +
+    # focus_fibroblast_layer +
+    focus_outline +
+    scale_fill_gradient(
+        low = "white", high = "red",
+        name = paste0("log1p(", gene_of_interest, ")")
+    ) +
+    labs(title = "Gene expression")
+
+p_neighbors <- focus_base +
+    geom_point(
+        data = focus_epithelial,
+        aes(x = x, y = y, fill = immune_neighbors),
+        size = cell_point_size, shape = 21
+    ) +
+    focus_immune_layer +
+    focus_outline +
+    scale_fill_gradient(low = "white", high = "red", name = "Immune neighbors") +
+    labs(title = "Immune cell neighborhood")
+
+p_local_moran <- focus_base +
+    geom_point(
+        data = focus_local,
+        aes(x = x, y = y, fill = quadrant, alpha = local_significant),
+        size = cell_point_size, shape = 21
+    ) +
+    # focus_immune_layer +
+    geom_polygon(
+        data = focus_polygons,
+        aes(x = x, y = y, group = patch, linetype = moran_significant),
+        fill = NA, linewidth = 1, color = "black"
+    ) +
+    geom_text(
+        data = focus_centroids, aes(x = x, y = y, label = round(delta_i, 2)),
+        size = 4, na.rm = TRUE
+    ) +
+    scale_fill_manual(
+        values = quadrant_colors, na.value = "grey75", name = "Quadrant"
+    ) +
+    scale_linetype_manual(
+        values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = significance_labels,
+        name = paste0("Global Moran's I\n", significance_title)
+    ) +
+    scale_alpha_manual(
+        values = c("FALSE" = 0.2, "TRUE" = 1),
+        labels = significance_labels,
+        name = paste0("Local Moran's I\n", significance_title)
+    ) +
+    focus_line_guide +
+    labs(title = "Residual spatial structure", subtitle = "Labels: patch Delta I")
+
+p_estimates <- focus_base +
+    geom_polygon(
+        data = focus_polygons,
+        aes(x = x, y = y, group = patch,
+            linetype = model_significant, fill = estimates),
+        color = "black", linewidth = 1
+    ) +
+    # focus_immune_layer +
+    scale_fill_gradient2(
+        low = "blue", mid = "white", high = "red", midpoint = 0,
+        na.value = "grey75", name = "Estimate"
+    ) +
+    scale_linetype_manual(
+        values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = significance_labels, name = significance_title
+    ) +
+    focus_line_guide +
+    labs(title = "Association with immune neighbors")
+
+# 4. Assemble the overview --------------------------------------------------
+patchwork::wrap_plots(
+    p_expression, p_neighbors, p_local_moran, p_estimates, ncol = 2
+) +
+    patchwork::plot_annotation(
+        title = paste0(gene_of_interest, " — region around patch ", patch_of_interest),
+        tag_levels = "A"
+    )
+```
+
+At a closer inspection, panel A seems to visually confirm that *Cldn4* is more 
+expressed in the luminal surface epithelium. Panel B shows that immune 
+cells tend to be located deeper, towards the villus axis. This could represent a 
+confounding factor, as the negative association between *Cldn4* and immune cell 
+proximity may be driven by the spatial structure of the tissue rather than a 
+true biological relationship. This could have effects on both the estimates and 
+the residual spatial autocorrelation.
+
+A possible solution is to enrich the model with covariates that take into 
+account the spatial context of each cell. 
+
+
+## Enrich the model
+
+To avoid confounding due to spatial structure, we can enrich the model with 
+covariates that describe the spatial context of each cell. For example, we can 
+include the distance to the nearest villus axis and the distance to the nearest 
+crypt base as covariates in the model.
+
+Higher distances should characterize cells that are more likely to be in the 
+luminal surface epithelium. Regressing out these distances should reduce the 
+residual spatial autocorrelation and enable a more accurate estimation of the 
+association between immune cell proximity and gene expression.
+
+### Define spatial covariates
+
+The supplied object does not contain annotated villus axes or crypt-base
+coordinates. As a first sensitivity analysis, we use distance to the nearest
+fibroblast and to the nearest stem cell as proxies for stromal proximity and
+crypt-base proximity, respectively.
+
+We use `log1p` distances to limit the influence of large distances. Cells that
+belong to a reference population have distance zero. The original `X` remains
+untransformed, so its coefficient retains the same units in both models.
+We keep all epithelial cells, the original patches, the Pearson transformation,
+and `k = 10` fixed; only the regression design changes.
+
+Globally, the new covariates are not strongly correlated with each other or with 
+`X`. 
+
+```{r enriched-covariates, class.source = "fold-show"}
+# Reference populations can be replaced with annotated structure coordinates.
+spatial_references <- list(
+    log_dist_fibroblast = xy[which(spe$tier1 == "Fibroblast"), , drop = FALSE],
+    log_dist_stem = xy[which(spe$tier2 == "Stem cells"), , drop = FALSE]
+)
+stopifnot(all(vapply(spatial_references, nrow, integer(1)) > 0L))
+
+enriched_xy <- spatialCoords(spe)[use, , drop = FALSE]
+spatial_covariates <- as.data.frame(lapply(spatial_references, function(reference) {
+    log1p(FNN::get.knnx(
+        data = as.matrix(reference), query = as.matrix(enriched_xy), k = 1
+    )$nn.dist[, 1])
+}))
+enriched_predictors <- cbind(de_predictors, spatial_covariates)
+stopifnot(
+    nrow(enriched_predictors) == length(patches),
+    all(is.finite(as.matrix(enriched_predictors)))
+)
+
+# Correlations across all epithelial cells are descriptive; fitting is within patch.
+cor(enriched_predictors)
+```
+
+Figure \@ref(fig:enriched-covariate-map) shows the spatial covariates on the 
+tissue.
+
+```{r enriched-covariate-map, fig.width=12, fig.height=6, fig.cap="Spatial covariates used in the extended model, shown on a log1p scale. Distances refer to cell populations, not annotated anatomical boundaries."}
+#| fig-width: 12
+#| fig-height: 6
+covariate_map <- dplyr::bind_rows(lapply(names(spatial_covariates), function(variable) {
+    data.frame(enriched_xy, covariate = variable,
+        value = spatial_covariates[[variable]])
+}))
+
+ggplot() +
+    geom_point(data = coords, aes(x, y), color = "grey90", size = 0.15) +
+    geom_point(data = covariate_map, aes(x, y, color = value), size = 0.5) +
+    facet_wrap(~ covariate, ncol = 2) +
+    scale_color_gradient(low = "white", high = "red") +
+    coord_fixed() +
+    theme_void() +
+    theme(legend.position = "bottom") +
+    labs(color = "log1p(distance)")
+```
+
+### Refit the model and recompute Moran's I
+
+The same extended predictor table must be passed to `patchDE()` and the OLS
+Moran diagnostics. Each model has its own OLS null expectation and variance:
+a change in $\Delta I$ therefore includes changes in both observed Moran's I
+and its reference expectation. BH correction is applied separately for each
+model, across all patch-gene tests for Moran's I and across all patch-gene
+coefficients for `X`. 
+
+```{r enriched-model-fit, class.source = "fold-show"}
+enriched_de_res <- patchDE(
+    y = t(assay(spe, "counts")[, use, drop = FALSE]),
+    df = enriched_predictors,
+    patch = patches,
+    method = "hasty",
+    pearson = TRUE,
+    tot = colSums(assay(spe, "counts")[, use, drop = FALSE]),
+    return_residuals = TRUE
+)
+
+enriched_moran_res <- getMoranGlobal(
+    residuals = enriched_de_res$residuals,
+    xy = enriched_xy,
+    patch = patches,
+    k = 10,
+    inference_method = "ols",
+    df = enriched_predictors,
+    p_adjust_method = "BH",
+    adjustment_scope = "global"
+)
+
+model_levels <- c("X only", "X + spatial covariates")
+enriched_moran_all <- dplyr::bind_rows(
+    dplyr::mutate(moran_res, model = model_levels[1]),
+    dplyr::mutate(enriched_moran_res, model = model_levels[2])
+) |>
+    dplyr::mutate(model = factor(model, levels = model_levels))
+
+# Report failures before restricting the comparison to valid paired results.
+enriched_moran_all |>
+    dplyr::count(model, status, name = "n_patch_gene_pairs")
+```
+
+### Compare residual spatial structure and the association with X
+
+We retain patch-gene pairs with valid Moran diagnostics in both models for the
+paired summaries and plots. 
+
+```{r enriched-model-comparison}
+# Collect X estimates without depending on the plotting tables above.
+enriched_effects <- dplyr::bind_rows(lapply(seq_along(model_levels), function(i) {
+    fit <- list(de_res, enriched_de_res)[[i]]
+    estimates <- as.data.frame.table(fit$de$X$ests, responseName = "estimate") |>
+        dplyr::rename(gene = Var1, patch = Var2)
+    p_values <- as.data.frame.table(fit$de$X$pvals, responseName = "p_value_est") |>
+        dplyr::rename(gene = Var1, patch = Var2)
+    dplyr::left_join(estimates, p_values, by = c("gene", "patch")) |>
+        dplyr::mutate(
+            gene = as.character(gene), patch = as.character(patch),
+            p_adjusted_est = p.adjust(p_value_est, method = "BH"),
+            model = factor(model_levels[i], levels = model_levels)
+        )
+}))
+
+enriched_comparison_long <- enriched_moran_all |>
+    dplyr::mutate(
+        gene = as.character(gene), patch = as.character(patch),
+        delta_i = observed - expected
+    ) |>
+    dplyr::left_join(enriched_effects, by = c("gene", "patch", "model"))
+
+enriched_comparison <- enriched_comparison_long |>
+    dplyr::filter(model == model_levels[1], status == "ok") |>
+    dplyr::select(-model) |>
+    dplyr::inner_join(
+        enriched_comparison_long |>
+            dplyr::filter(model == model_levels[2], status == "ok") |>
+            dplyr::select(-model),
+        by = c("gene", "patch"), suffix = c("_original", "_enriched")
+    ) |>
+    dplyr::mutate(
+        change_observed = observed_enriched - observed_original,
+        change_expected = expected_enriched - expected_original,
+        change_delta_i = delta_i_enriched - delta_i_original,
+        change_estimate = estimate_enriched - estimate_original
+    )
+
+enriched_comparison |>
+    dplyr::summarise(
+        n_paired = dplyr::n(),
+        median_change_observed = median(change_observed),
+        median_change_expected = median(change_expected),
+        median_change_delta_i = median(change_delta_i),
+        fraction_delta_i_reduced = mean(change_delta_i < 0),
+        n_moran_significant_original = sum(p_adjusted_original < 0.05),
+        n_moran_significant_enriched = sum(p_adjusted_enriched < 0.05)
+    )
+
+enriched_comparison |>
+    with(table(
+    original_X_significant = p_adjusted_est_original < 0.05,
+    enriched_X_significant = p_adjusted_est_enriched < 0.05
+  ))
+```
+
+From a total of `r nrow(enriched_comparison)` patch-gene pairs with valid Moran 
+diagnostics in both models, `r round(sum(enriched_comparison$change_delta_i < 0)/nrow(enriched_comparison) * 100, 1)`% of pairs show a
+reduction in the residual Moran displacement after including the additional 
+covariates. This led to `r sum(enriched_comparison$p_adjusted_original < 0.05, na.rm = TRUE)` 
+patch-gene pairs with significant residual spatial structure in the original 
+model, to `r sum(enriched_comparison$p_adjusted_enriched < 0.05, na.rm = TRUE)` pairs after including the additional covariates.
+
+The inclusion of the two spatial covariates also changed the number of 
+patch-gene pairs with a significant association between immune cell proximity 
+and gene expression: of the `r sum(enriched_comparison$p_adjusted_est_original < 0.05, na.rm = TRUE)` significant pairs in the original model, only `r sum(enriched_comparison$p_adjusted_est_enriched < 0.05 & enriched_comparison$p_adjusted_est_original < 0.05, na.rm = TRUE)` remained 
+significant after including the additional covariates and `r sum(enriched_comparison$p_adjusted_est_enriched < 0.05 & enriched_comparison$p_adjusted_est_original >= 0.05, na.rm = TRUE)` new pairs became significant.
+
+Figure \@ref(fig:enriched-model-scatter) shows the paired comparison of residual Moran displacement and the coefficient of `X` before and after including the additional 
+covariates. 
+
+```{r enriched-model-scatter, fig.width=12, fig.height=6, fig.cap="Paired comparison of residual Moran displacement (left) and the coefficient of X (right). The dashed line indicates equality. Blue points in the right panel indicate a reduction in Delta I after adjustment."}
+#| fig-width: 12
+#| fig-height: 6
+p_enriched_moran <- ggplot(enriched_comparison,
+    aes(delta_i_original, delta_i_enriched)) +
+    geom_point(alpha = 0.2, size = 0.5, color = "cyan4") +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+    theme_minimal() +
+    labs(x = expression(Delta * I ~ "(X only)"),
+        y = expression(Delta * I ~ "(extended model)"))
+
+p_enriched_effect <- ggplot(enriched_comparison,
+    aes(estimate_original, estimate_enriched, color = change_delta_i)) +
+    geom_point(alpha = 0.5, size = 0.7, na.rm = TRUE) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+    scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(x = "X estimate (X only)", y = "X estimate (extended model)",
+        color = expression(Change ~ "in" ~ Delta * I))
+
+p_enriched_moran | p_enriched_effect
+```
+
+### Migration of the paired p-values
+
+Figure \@ref(fig:enriched-pp-migration) extends the earlier pp-plot by connecting
+each patch-gene pair's original position (open circle) to its position after
+covariate adjustment (filled point). Arrows point towards the extended model.
+The axes retain the BH-adjusted p-values from the full analyses.
+
+Opacity highlights associations with `X` that remain or become significant.
+Pairs that lose significance are fainter, and pairs that are non-significant
+in both models form a faint background. Color indicates the sign of the `X`
+coefficient in the extended model. Labels identify associations that are
+significant after adjustment. The horizontal zoom retains the complete
+trajectories of all associations significant in at least one model; extreme
+background trajectories may extend beyond the displayed range.
+
+Movement from the upper-right to the upper-left quadrant indicates that an
+association remains significant while residual spatial autocorrelation is no
+longer detected. Downward movement indicates weaker evidence for the
+association with `X`; leftward movement indicates weaker evidence for residual
+spatial structure. These changes describe sensitivity to covariate adjustment,
+not proof that confounding has been removed. 
+
+```{r enriched-pp-migration, fig.width=15, fig.height=7, fig.cap="Migration of BH-adjusted p-values after spatial covariate adjustment. Open circles show the original model; arrows lead to filled points for the extended model. Opacity highlights associations with X that remain or become significant. Colors show the sign of the extended-model coefficient. Dashed lines mark adjusted p = 0.05 for both tests."}
+#| fig-width: 15
+#| fig-height: 7
+pp_significance_level <- 0.05
+pp_transition_levels <- c(
+    "Not significant in either model", "Lost significance",
+    "Remained significant", "Became significant"
+)
+
+pp_migration <- enriched_comparison |>
+    dplyr::filter(
+        is.finite(p_adjusted_original), is.finite(p_adjusted_enriched),
+        is.finite(p_adjusted_est_original), is.finite(p_adjusted_est_enriched),
+        is.finite(estimate_enriched)
+    ) |>
+    dplyr::mutate(
+        # Keep underflowed p-values plottable without dropping those pairs.
+        moran_before = -log10(pmax(p_adjusted_original, .Machine$double.xmin)),
+        moran_after = -log10(pmax(p_adjusted_enriched, .Machine$double.xmin)),
+        effect_before = -log10(pmax(p_adjusted_est_original, .Machine$double.xmin)),
+        effect_after = -log10(pmax(p_adjusted_est_enriched, .Machine$double.xmin)),
+        significant_before = p_adjusted_est_original < pp_significance_level,
+        significant_after = p_adjusted_est_enriched < pp_significance_level,
+        transition = factor(dplyr::case_when(
+            significant_before & significant_after ~ "Remained significant",
+            !significant_before & significant_after ~ "Became significant",
+            significant_before & !significant_after ~ "Lost significance",
+            TRUE ~ "Not significant in either model"
+        ), levels = pp_transition_levels),
+        effect_sign = dplyr::case_when(
+            estimate_enriched > 0 ~ "Positive",
+            estimate_enriched < 0 ~ "Negative",
+            TRUE ~ "Zero"
+        )
+    ) |>
+    # Draw the highlighted trajectories last so they remain visible.
+    dplyr::arrange(transition)
+
+pp_highlighted <- dplyr::filter(pp_migration, significant_before | significant_after)
+pp_xlim <- c(0, 1.05 * max(c(
+    -log10(pp_significance_level),
+    pp_highlighted$moran_before, pp_highlighted$moran_after
+)))
+
+ggplot(pp_migration, aes(color = effect_sign, alpha = transition)) +
+    geom_segment(
+        aes(x = moran_before, y = effect_before,
+            xend = moran_after, yend = effect_after),
+        arrow = grid::arrow(length = grid::unit(0.08, "inches"), type = "closed"),
+        linewidth = 0.35, show.legend = FALSE
+    ) +
+    geom_point(aes(x = moran_before, y = effect_before),
+        shape = 1, size = 1.5, show.legend = FALSE) +
+    geom_point(aes(x = moran_after, y = effect_after), size = 1.8) +
+    geom_hline(yintercept = -log10(pp_significance_level),
+        linetype = "dashed", color = "grey50") +
+    geom_vline(xintercept = -log10(pp_significance_level),
+        linetype = "dashed", color = "grey50") +
+    ggrepel::geom_text_repel(
+        data = dplyr::filter(pp_migration, significant_after),
+        aes(x = moran_after, y = effect_after,
+            label = paste0(gene, " - ", patch)),
+        alpha = 1, size = 3, max.overlaps = 20, seed = 123,
+        show.legend = FALSE
+    ) +
+    scale_color_manual(values = c(Positive = "red", Negative = "blue", Zero = "grey50")) +
+    scale_alpha_manual(values = c(
+        "Not significant in either model" = 0.02,
+        "Lost significance" = 0.15,
+        "Remained significant" = 0.85,
+        "Became significant" = 1
+    ), drop = FALSE) +
+    guides(
+        color = guide_legend(override.aes = list(alpha = 1)),
+        alpha = guide_legend(override.aes = list(color = "black", size = 3))
+    ) +
+    coord_cartesian(xlim = pp_xlim) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = "-log10(BH-adjusted p-value for residual Moran's I)",
+        y = "-log10(BH-adjusted p-value for association with X)",
+        color = "Extended-model effect", alpha = "Association with X",
+        subtitle = "Open circle: original model; arrow and filled point: extended model"
+    )
+```
+
+### Revisit the selected gene and region
+
+We reuse `gene_of_interest`, the patch-defined zoom, and the quadrant colors
+from the earlier overview. Both local analyses cover every epithelial cell for
+this gene before zooming, with BH correction across cells separately per model.
+Patch labels in the upper panels show global $\Delta I$ from the full
+patch-gene analyses. The lower panels show the coefficient of `X` on a common
+color scale, with solid outlines for significant associations. Coefficient
+p-values retain BH correction across the full patch-gene family for each model.
+
+```{r enriched-focus-comparison}
+enriched_comparison |>
+    dplyr::filter(gene == gene_of_interest, patch == as.character(patch_of_interest)) |>
+    dplyr::select(
+        gene, patch, delta_i_original, delta_i_enriched,
+        estimate_original, estimate_enriched,
+        p_adjusted_est_original, p_adjusted_est_enriched,
+        p_adjusted_original, p_adjusted_enriched
+    )
+```
+
+```{r enriched-local-moran, class.source = "fold-show"}
+enriched_focus_local <- getMoranLocal(
+    residuals = enriched_de_res$residuals[, gene_of_interest, drop = FALSE],
+    xy = enriched_xy,
+    patch = patches,
+    k = local_k,
+    inference_method = "ols",
+    df = enriched_predictors,
+    p_adjust_method = "BH",
+    adjustment_scope = "global"
+)
+
+enriched_focus_cells <- dplyr::bind_rows(
+    dplyr::mutate(focus_local, model = model_levels[1]),
+    dplyr::mutate(enriched_focus_local, model = model_levels[2])
+) |>
+    dplyr::mutate(
+        model = factor(model, levels = model_levels),
+        local_significant = !is.na(p_adjusted) & p_adjusted < significance_level
+    )
+
+enriched_focus_polygons <- dplyr::bind_rows(lapply(model_levels, function(model_name) {
+    annotations <- enriched_comparison_long |>
+        dplyr::filter(model == model_name, gene == gene_of_interest) |>
+        dplyr::transmute(
+            patch, delta_i = ifelse(status == "ok", delta_i, NA_real_),
+            moran_significant = !is.na(p_adjusted) & p_adjusted < significance_level,
+            estimate,
+            model_significant = !is.na(p_adjusted_est) &
+                p_adjusted_est < significance_level
+        )
+    getPatchPolys(xy = enriched_xy, patch = patches, patch_data = annotations) |>
+        dplyr::mutate(model = factor(model_name, levels = model_levels))
+}))
+enriched_focus_centroids <- enriched_focus_polygons |>
+    dplyr::group_by(model, patch, delta_i) |>
+    dplyr::summarise(x = mean(x), y = mean(y), .groups = "drop")
+```
+
+```{r enriched-region-map, fig.width=12, fig.height=10, fig.cap="Residual spatial structure (A–B) and effect sizes for X (C–D), before and after covariate adjustment in the same region. In A–B, full opacity indicates significant local Moran tests, solid outlines indicate significant global Moran tests, and labels show global Delta I. In C–D, colors show X coefficients on a shared scale and solid outlines indicate significant associations with X. Significance uses BH-adjusted p-values at the selected threshold."}
+#| fig-width: 12
+#| fig-height: 10
+# Reuse the background, zoom, point sizes, and legend style of gene-patch-overview.
+# Explicit limits keep the effect-size scale identical in both model panels.
+enriched_effect_limits <- range(c(
+    0, enriched_focus_polygons$estimate[is.finite(enriched_focus_polygons$estimate)]
+))
+
+enriched_region_plots <- lapply(model_levels, function(model_name) {
+    model_cells <- dplyr::filter(enriched_focus_cells, model == model_name)
+    model_polygons <- dplyr::filter(enriched_focus_polygons, model == model_name)
+    model_centroids <- dplyr::filter(enriched_focus_centroids, model == model_name)
+
+    p_moran <- focus_base +
+        geom_point(
+            data = model_cells,
+            aes(x = x, y = y, fill = quadrant, alpha = local_significant),
+            size = cell_point_size, shape = 21
+        ) +
+        geom_polygon(
+            data = model_polygons,
+            aes(x = x, y = y, group = patch, linetype = moran_significant),
+            fill = NA, linewidth = 1, color = "black"
+        ) +
+        geom_text(
+            data = model_centroids,
+            aes(x = x, y = y, label = round(delta_i, 2)),
+            size = 4, na.rm = TRUE
+        ) +
+        scale_fill_manual(
+            values = quadrant_colors, na.value = "grey75", name = "Quadrant"
+        ) +
+        scale_linetype_manual(
+            values = c("FALSE" = "dotted", "TRUE" = "solid"),
+            labels = significance_labels,
+            name = paste0("Global Moran's I\n", significance_title)
+        ) +
+        scale_alpha_manual(
+            values = c("FALSE" = 0.2, "TRUE" = 1),
+            labels = significance_labels,
+            name = paste0("Local Moran's I\n", significance_title)
+        ) +
+        focus_line_guide +
+        labs(title = "Residual spatial structure",
+            subtitle = paste0(model_name, " — labels: patch Delta I"))
+
+    p_effect <- focus_base +
+        geom_polygon(
+            data = model_polygons,
+            aes(x = x, y = y, group = patch,
+                linetype = model_significant, fill = estimate),
+            color = "black", linewidth = 1
+        ) +
+        scale_fill_gradient2(
+            low = "blue", mid = "white", high = "red", midpoint = 0,
+            limits = enriched_effect_limits, na.value = "grey75", name = "Estimate"
+        ) +
+        scale_linetype_manual(
+            values = c("FALSE" = "dotted", "TRUE" = "solid"),
+            labels = significance_labels, name = significance_title
+        ) +
+        focus_line_guide +
+        labs(title = "Association with immune neighbors", subtitle = model_name)
+
+    list(moran = p_moran, effect = p_effect)
+})
+
+# Four separate panels, with the same arrangement and lettering as the overview.
+patchwork::wrap_plots(
+    enriched_region_plots[[1]]$moran, enriched_region_plots[[2]]$moran,
+    enriched_region_plots[[1]]$effect, enriched_region_plots[[2]]$effect,
+    ncol = 2
+) +
+    patchwork::plot_annotation(
+        title = paste0(gene_of_interest, " — region around patch ", patch_of_interest),
+        tag_levels = "A"
+    )
+
+```
+
+The reduction in residual spatial autocorrelation after including stromal- and 
+stem-cell proximity covariates suggests that the X-only model did not fully 
+capture spatially structured expression variation for a subset of patch–gene 
+pairs. This finding is consistent with model underspecification due to omitted 
+spatial context, but does not establish that the original X coefficients were 
+biased or that the extended model is correctly specified.
+
 # Session information
 
 ```{r session-info}
