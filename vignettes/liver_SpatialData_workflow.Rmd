@@ -57,10 +57,10 @@ separate elements:
   (**patches x patch features**), stored as a reducedDim of the patch table.
 
 The `.sd`-suffixed functions used below (`embedCellNeighborhoods.sd()`,
-`getPatches.sd()`, `patchDE.sd()`, `patchMetaAnalysis.sd()`,
-`moranTest.sd()`) read $X$, $Z$, expression, and patch assignments from the
-table selected with the `table` argument, and spatial coordinates from the
-shapes element that table annotates. All of them attach their results back
+`getPatches.sd()`, `patchDE.sd()`, `patchMetaAnalysis.sd()`) read $X$, $Z$,
+expression, and patch assignments from the table selected with the `table`
+argument, and spatial coordinates from the shapes element that table
+annotates. All of them attach their results back
 onto `sd` and return it.
 
 # Data and analysis question
@@ -230,37 +230,23 @@ round(head(reducedDim(table(sd), "Z")[, 1:5], 3), 2)
 
 Patches are built on hepatocytes only. Replacing `table` with a subset of its
 cells would make `spatialdataR` drop the geometries of the remaining cells, so
-we add the hepatocytes as a separate shapes/table pair, `hep_shape` and
-`hepatocytes`, which carry over $X$ and $Z$ computed above, and merge it into
-`sd` with `combine()`.
-
-Renaming the shapes element with `shapeNames<-` would drop the table, whose
-region still points to the old name. We therefore point the table to the new
-name, both per cell (`regions<-`) and in its `SpatialData` attributes, and
-build the new object from scratch.
+we add the hepatocytes as a separate shapes/table pair with `addSubset.sd()`:
+it takes the subset table, copies the geometries of its cells into a new
+shapes element, `hep_shape`, and stores the table as `hepatocytes`, carrying
+over $X$ and $Z$ computed above.
 
 Most genes of the panel are markers of non-parenchymal cells and are almost
 never detected in hepatocytes. They carry no information about hepatocyte
 zonation and make the within-patch fits unstable, so we keep the genes
-detected in at least 10% of hepatocytes. Subsetting the rows of a table
-leaves the shapes it annotates untouched.
+detected in at least 10% of hepatocytes.
 
 ```{r define-subset}
-hep <- query(sd, annotation == "Hepatocytes")
-
-hep_table <- table(hep)
+hep_table <- table(sd)[, table(sd)$annotation == "Hepatocytes"]
 detection <- Matrix::rowMeans(assay(hep_table, "X") > 0)
 hep_table <- hep_table[detection >= 0.1, ]
 rownames(hep_table)
 
-regions(hep_table) <- "hep_shape"
-int_metadata(hep_table)$spatialdata_attrs$region <- "hep_shape"
-
-hep <- SpatialData(
-  shapes = list(hep_shape = shapes(hep)$nucleus_boundaries),
-  tables = list(hepatocytes = hep_table)
-)
-sd <- spatialdataR::combine(sd, hep)
+sd <- addSubset.sd(sd, hep_table, table = "hepatocytes", shape = "hep_shape")
 sd
 ```
 
@@ -403,7 +389,6 @@ sd <- patchDE.sd(
   predictor_cols = "dist_portal",
   assay = "logcounts",
   method = "limma",
-  return_residuals = TRUE,
   table = "hepatocytes"
 )
 ```
@@ -490,32 +475,7 @@ hepatocyte zonation, rule out this kind of spillover.
 
 ## Spatial validation
 
-`moranTest.sd()` tests the within-patch residuals of the top genes for
-remaining spatial autocorrelation, which would indicate structure not
-explained by distance to the portal tract.
-
-```{r moran}
-sd_moran <- sd
-table(sd_moran, "hepatocytes") <- table(sd_moran, "hepatocytes")[top_genes, ]
-
-sd_moran <- moranTest.sd(
-  sd_moran,
-  k = 10,
-  n_permutations = 20,
-  table = "hepatocytes"
-)
-
-moran_patches <- table(sd_moran, "patches")[top_genes, ]
-moran_test <- data.frame(
-  gene = rep(top_genes, times = ncol(moran_patches)),
-  patch = rep(colnames(moran_patches), each = length(top_genes)),
-  observed = as.vector(assay(moran_patches, "moran_observed")),
-  p_adjusted = as.vector(assay(moran_patches, "moran_p_adjusted"))
-)
-head(moran_test[order(moran_test$observed, decreasing = TRUE), ])
-```
-
-Finally, we project the patch effects of a periportal and a pericentral marker
+We project the patch effects of a periportal and a pericentral marker
 back onto the tissue. If the direction of the effect is consistent across
 patches regardless of their location, the zonation gradient is a shared
 property of lobules; patches with a reversed or null effect are candidates

@@ -323,6 +323,99 @@ embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NUL
 }
 
 
+#' Add a subset of cells to a SpatialData object
+#'
+#' Adds a subset of the cells of a table of a `SpatialData` object, such as
+#' the response cells of an analysis, as a new table together with a new
+#' shapes element holding their geometries, so that the `.sd` wrappers can be
+#' run on the subset alone.
+#'
+#' Replacing a table with a subset of its cells would make `spatialdataR` drop
+#' the geometries of the other cells from the shapes element it annotates, so
+#' the subset gets its own shapes element instead. `value` is typically a
+#' table of `sd` subset with `[`, by cells and optionally by genes. Its
+#' geometries are copied from the shapes element it annotates (its `region`),
+#' matched by instance ID, and the new shapes element keeps the metadata of
+#' that element, such as coordinate transformations. This is equivalent to,
+#' but much faster than, combining `sd` with the output of
+#' `spatialdataR::query()` after renaming its elements.
+#'
+#' @param sd A `SpatialData` object.
+#' @param value A `SingleCellExperiment` holding the subset: a table of `sd`
+#'   subset by cells (and optionally genes), which annotates a single shapes
+#'   element of `sd` and has an instance key and a unique instance ID for
+#'   every cell.
+#' @param table Name of the new table. An existing table of the same name is
+#'   overwritten.
+#' @param shape Name of the new shapes element holding the geometries of the
+#'   cells of `value`. Must differ from the shapes element `value` annotates,
+#'   and must not be annotated by tables other than `table`. An existing
+#'   shapes element of the same name is overwritten.
+#' @return `sd` with the new shapes element `shape` and the new table `table`,
+#'   which is `value` annotating `shape`.
+#' @seealso [getPatches.sd()], which takes the name of the new table as its
+#'   `table` argument.
+#'
+#' @examplesIf requireNamespace("spatialdataR", quietly = TRUE)
+#' library(SpatialExperiment)
+#' library(spatialdataR)
+#' spe <- readRDS(system.file("extdata", "cosmx_carcinoma.rds", package = "SpaceMosaic"))
+#' sd <- spe_to_spatialdata(spe)
+#' cancer <- table(sd)[, table(sd)$celltype == "Cancer.cells"]
+#' sd <- addSubset.sd(sd, cancer, table = "cancer_cells", shape = "cancer_shape")
+#' sd
+#' @export
+addSubset.sd <- function(sd, value, table, shape) {
+    .require_spatialdataR()
+    .check_sd(sd)
+    if (!methods::is(value, "SingleCellExperiment")) {
+        stop("`value` must be a SingleCellExperiment.")
+    }
+    for (arg in c("table", "shape")) {
+        x <- get(arg)
+        if (!is.character(x) || length(x) != 1L || is.na(x) || !nzchar(x)) {
+            stop("`", arg, "` must be a single non-empty character string.")
+        }
+    }
+    region <- unique(spatialdataR::region(value))
+    if (length(region) != 1L ||
+        !region %in% spatialdataR::shapeNames(sd)) {
+        stop("`value` must annotate a single shapes element of `sd`.")
+    }
+    if (shape == region) {
+        stop("`shape` must differ from the shapes element `value` ",
+             "annotates ('", region, "'), whose geometries it would replace.")
+    }
+    others <- setdiff(spatialdataR::tableNames(sd), table)
+    annotating <- others[vapply(others, function(t)
+        shape %in% spatialdataR::region(spatialdataR::table(sd, t)),
+        logical(1))]
+    if (length(annotating) > 0) {
+        stop("Shapes element '", shape, "' is annotated by table(s) ",
+             paste0("'", annotating, "'", collapse = ", "),
+             "; choose another `shape`.")
+    }
+
+    # Geometries of the cells of `value`, in its column order. .sdCoords()
+    # checks the instance key and IDs and that every cell has a geometry.
+    .sdCoords(sd, value)
+    ik <- spatialdataR::meta(value)$instance_key
+    orig <- spatialdataR::shapes(sd)[[region]]
+    geom <- sf::st_as_sf(spatialdataR::data(orig))
+    geom <- geom[match(spatialdataR::instances(value), geom[[ik]]), ]
+    meta <- spatialdataR::meta(orig)
+    spatialdataR::instance_key(meta) <- ik
+    spatialdataR::shape(sd, shape) <- spatialdataR::SpatialDataShape(
+        spatialdataR::data(.sdShape(geom)), meta = meta)
+
+    spatialdataR::regions(value) <- shape
+    SingleCellExperiment::int_metadata(value)$spatialdata_attrs$region <- shape
+    # The geometries were just built from the cells of `value`, one per cell
+    # in the same order, so there is nothing to drop from them.
+    .sdSetTable(sd, table, value, sync = FALSE)
+}
+
+
 #' Run the SpaceMosaic patching workflow on a `SpatialData` object
 #'
 #' Convenience wrapper for the SpaceMosaic patching workflow on a

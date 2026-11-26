@@ -322,6 +322,62 @@ test_that("getPatches.sd on a cell-subsetted object matches getPatches.spe", {
   expect_identical(sd_table(result)$patch, expected$patch)
 })
 
+test_that("addSubset.sd adds the subset as a new shapes/table pair", {
+  keep <- sd_table(sd)$celltype == "Cancer.cells"
+  value <- sd_table(sd)[1:10, keep]
+  result <- addSubset.sd(sd, value, table = "cancer_cells", shape = "cancer_shape")
+
+  sub <- sd_table(result, "cancer_cells")
+  expect_identical(colnames(sub), colnames(value))
+  expect_identical(rownames(sub), rownames(value))
+  expect_identical(spatialdataR::instances(sub), spatialdataR::instances(value))
+  expect_identical(unique(spatialdataR::region(sub)), "cancer_shape")
+  expect_equal(length(spatialdataR::shapes(result)$cancer_shape), sum(keep))
+
+  # Coordinates of the subset are those of its cells in the SpatialExperiment.
+  xy <- SpaceMosaic:::.sdCoords(result, sub)
+  expected <- SpatialExperiment::spatialCoords(spe)[colnames(sub), ]
+  expect_equal(unname(xy), unname(expected))
+
+  # The original table and its geometries are untouched.
+  expect_identical(sd_table(result, "table"), sd_table(sd))
+  expect_equal(length(spatialdataR::shapes(result)$shape1), ncol(spe))
+})
+
+test_that("getPatches.sd on addSubset.sd output matches getPatches.spe", {
+  spe_sub <- spe[, spe$celltype == "Cancer.cells"]
+  sd_sub <- addSubset.sd(
+    sd, sd_table(sd)[, sd_table(sd)$celltype == "Cancer.cells"],
+    table = "cancer_cells", shape = "cancer_shape"
+  )
+
+  set.seed(7)
+  expected <- getPatches.spe(
+    spe_sub, X = "distance_to_fibroblast", npatches = 4, n_iters = 3,
+    verbose = FALSE
+  )
+  set.seed(7)
+  result <- getPatches.sd(
+    sd_sub, X = "distance_to_fibroblast", npatches = 4, n_iters = 3,
+    table = "cancer_cells", verbose = FALSE
+  )
+
+  expect_identical(sd_table(result, "cancer_cells")$patch, expected$patch)
+})
+
+test_that("addSubset.sd gives informative errors on invalid input", {
+  value <- sd_table(sd)[, 1:20]
+  expect_error(addSubset.sd(sd, as.matrix(SummarizedExperiment::assay(value)), "sub", "sub_shape"),
+               "SingleCellExperiment")
+  expect_error(addSubset.sd(sd, value, "sub", "shape1"), "must differ")
+  expect_error(addSubset.sd(sd, value, c("a", "b"), "sub_shape"), "single")
+  sd_sub <- addSubset.sd(sd, value, "sub", "sub_shape")
+  expect_error(addSubset.sd(sd_sub, value, "other", "sub_shape"),
+               "annotated by table")
+  # Overwriting the same table and shapes element is allowed.
+  expect_silent(addSubset.sd(sd_sub, value[, 1:10], "sub", "sub_shape"))
+})
+
 test_that("getPatches.sd stores only polygons and patch IDs when log_iters/patch_diagnostics are FALSE", {
   set.seed(123)
   expected <- getPatches.spe(

@@ -54,15 +54,15 @@ and the expression data in separate elements:
   (**patches x patch features**), stored as a reducedDim of the patch table.
 
 The `.sd`-suffixed functions used below (`embedCellNeighborhoods.sd()`,
-`getPatches.sd()`, `patchDE.sd()`, `patchMetaAnalysis.sd()`,
-`moranTest.sd()`) are `SpatialData` wrappers: they read $X$, $Z$, expression,
+`getPatches.sd()`, `patchDE.sd()`, `patchMetaAnalysis.sd()`) are `SpatialData`
+wrappers: they read $X$, $Z$, expression,
 and patch assignments from the table selected with the `table` argument, and
 spatial coordinates from the shapes element that table annotates.
 All of them attach their results back onto `sd` and return it.
 `getPatches.sd()` stores the patch polygons as a new shapes element,
 `patch_polys`, and creates a patch table, `patches`, that annotates them with
-one column per patch. `patchDE.sd()`, `patchMetaAnalysis.sd()` and
-`moranTest.sd()` store their genes x patches results as assays of that table,
+one column per patch. `patchDE.sd()` and `patchMetaAnalysis.sd()` store their genes x patches
+results as assays of that table,
 and `patchDE.sd()` also adds a `"residuals"` assay to the cell table when
 `return_residuals = TRUE`.
 
@@ -144,16 +144,14 @@ head(reducedDim(table(sd), "Z")[, 1:5], 3)
 Patches are built on the response cells only. Replacing `table` with a subset
 of its cells would make `spatialdataR` drop the geometries of the remaining
 cells from `shape1`, so we instead add the cancer cells as a separate
-shapes/table pair, `cancer_shape` and `cancer_cells`, carrying over $X$ and
-$Z$ computed above. We convert them to a new `SpatialData` object and merge it
-into `sd` with `combine()` from `spatialdataR`. The shapes element and the
-table must have different names.
+shapes/table pair with `addSubset.sd()`: it takes the subset table, copies the
+geometries of its cells into a new shapes element, `cancer_shape`, and stores
+the table as `cancer_cells`, carrying over $X$ and $Z$ computed above. The
+shapes element and the table must have different names.
 
 ```{r define-subset}
-cancer <- query(sd, celltype == 'Cancer.cells')
-shapeNames(cancer) <- "cancer_shape"
-tableNames(cancer) <- "cancer_cells"
-sd <- spatialdataR::combine(sd, cancer)
+cancer <- table(sd)[, table(sd)$celltype == "Cancer.cells"]
+sd <- addSubset.sd(sd, cancer, table = "cancer_cells", shape = "cancer_shape")
 sd
 ```
 
@@ -306,8 +304,7 @@ colData, and reads patch assignments from its `patch_column`; cells with a
 missing patch assignment are dropped automatically. The estimates, standard
 errors and p-values are stored as the assays `est_distance`, `se_distance`
 and `pval_distance` (genes x patches) of the `patches` table. Running
-`patchDE.sd()` again replaces them, together with any meta-analysis and
-Moran's I results.
+`patchDE.sd()` again replaces them, together with any meta-analysis results.
 
 For raw counts, `pearson = TRUE` computes Pearson residuals separately within
 each patch and requires `tot` to name a colData column holding per-cell total
@@ -321,7 +318,6 @@ sd <- patchDE.sd(
   method = "limma",
   pearson = FALSE,
   tot = 'total',
-  return_residuals = TRUE,
   table = "cancer_cells"
 )
 ```
@@ -380,35 +376,7 @@ heatmap(
 ```
 
 
-`return_residuals = TRUE` stored the within-patch residuals as a
-`"residuals"` assay of the `cancer_cells` table, which `moranTest.sd()` reads
-directly. To test only the top genes, replace that table by its subset of
-rows; cells, and therefore the shapes it annotates, are left untouched.
-Moran's I statistics are stored as `moran_` assays of the `patches` table,
-with `NA` for genes that were not tested.
-
-```{r moran}
-sd_moran <- sd
-table(sd_moran, "cancer_cells") <- table(sd_moran, "cancer_cells")[top_genes, ]
-
-sd_moran <- moranTest.sd(
-  sd_moran,
-  k = 20,
-  n_permutations = 20,
-  table = "cancer_cells"
-)
-
-moran_patches <- table(sd_moran, "patches")[top_genes, ]
-moran_test <- data.frame(
-  gene = rep(top_genes, times = ncol(moran_patches)),
-  patch = rep(colnames(moran_patches), each = length(top_genes)),
-  observed = as.vector(assay(moran_patches, "moran_observed")),
-  p_adjusted = as.vector(assay(moran_patches, "moran_p_adjusted"))
-)
-head(moran_test[order(moran_test$observed, decreasing = TRUE), ])
-```
-
-Finally, project representative effects back onto the tissue. Confirm that
+Project representative effects back onto the tissue. Confirm that
 their direction agrees with the predictor and is not driven by an unmodeled
 sample, anatomical compartment, low-quality region, or segmentation artifact.
 
