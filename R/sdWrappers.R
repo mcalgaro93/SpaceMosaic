@@ -126,6 +126,42 @@
     spatialdataR::SpatialDataShape(x_duck, meta = meta)
 }
 
+# Store the table `value` as `tables(sd)[[i]]`. spatialdataR's `table<-` then
+# subsets every shapes element the table annotates to the table's instances
+# (.sync_shapes_on_drop()), which runs several DuckDB queries and leaves
+# temporary views in the connection that make every later query slower, even
+# when nothing is dropped. When `value` annotates the same region with the
+# same instance IDs, in the same order, as the table it replaces, that sync is
+# a no-op, so the table is written to the slot directly. `sync = FALSE` skips
+# the sync also for a new table, when the caller has just created the
+# annotated geometries to match it (one per instance, in instance order).
+# Otherwise this falls back to `table<-`.
+.sdSetTable <- function(sd, i, value, sync = NA) {
+    if (is.numeric(i)) i <- spatialdataR::tableNames(sd)[i]
+    if (is.na(sync)) {
+        sync <- TRUE
+        if (i %in% spatialdataR::tableNames(sd)) {
+            old <- spatialdataR::table(sd, i)
+            sync <- !(identical(spatialdataR::region(old),
+                                spatialdataR::region(value)) &&
+                      identical(spatialdataR::meta(old)$instance_key,
+                                spatialdataR::meta(value)$instance_key) &&
+                      identical(spatialdataR::instances(old),
+                                spatialdataR::instances(value)))
+        }
+    }
+    if (sync) {
+        spatialdataR::table(sd, i) <- value
+        return(sd)
+    }
+    tabs <- methods::slot(sd, "tables")
+    tabs[[i]] <- value
+    # Like spatialdataR's setters, this does not validate the whole object
+    # (slot<- only checks the class of the table list).
+    methods::slot(sd, "tables") <- tabs
+    sd
+}
+
 # Make the table `y` annotate the shapes element `region`: column i of `y` is
 # the geometry whose `instance_key` column equals `ids[i]`. spatialdataR does
 # not export `region_key<-`, and `regions<-` fails on a table without a
@@ -283,8 +319,7 @@ embedCellNeighborhoods.sd <- function(sd, embedding, ks = c(5, 50), tissue = NUL
 
     embedding_mat <- SingleCellExperiment::reducedDim(sce, embedding)
     SingleCellExperiment::reducedDim(sce, name) <- embedCellNeighborhoods(embedding_mat, .sdCoords(sd, sce), ks, tissue = tissue_ids)
-    spatialdataR::table(sd, table) <- sce
-    return(sd)
+    .sdSetTable(sd, table, sce)
 }
 
 
@@ -477,7 +512,7 @@ getPatches.sd <- function(sd, X, npatches,
     }
 
     SummarizedExperiment::colData(sce)[[patch_column]] <- patch_vec
-    spatialdataR::table(sd, table) <- sce
+    sd <- .sdSetTable(sd, table, sce)
 
     # Patch polygons (convex hulls) as the shapes element `patch_shape`
     polys <- getPatchPolys(xy = xy, patch = patch_vec)
@@ -486,8 +521,12 @@ getPatches.sd <- function(sd, X, npatches,
                 "or patch table were stored.")
         return(sd)
     }
+    # Polygons in numeric patch order, the column order of the patch table,
+    # so the table can be stored below without re-syncing the polygons.
+    polys_sf <- .patchPolysToSf(polys)
+    polys_sf <- polys_sf[order(as.integer(as.character(polys_sf$patch))), ]
     spatialdataR::shape(sd, patch_shape) <-
-        .sdShape(.patchPolysToSf(polys), instance_key = "patch")
+        .sdShape(polys_sf, instance_key = "patch")
 
     # Patch table: one column per patch and no rows, annotating the patch
     # polygons. getPatches() labels patches "1", "2", ..., so they are sorted
@@ -527,9 +566,10 @@ getPatches.sd <- function(sd, X, npatches,
         SingleCellExperiment::reducedDim(y, "ss_log") <-
             patchResult$ss_log[patch_ids, , drop = FALSE]
     }
-    spatialdataR::table(sd, patch_table) <-
-        .sdAnnotate(y, patch_shape, "patch", patch_ids)
-    sd
+    # The polygons were just built from these patches (patches with fewer
+    # than three cells have none), so there is nothing to drop from them.
+    .sdSetTable(sd, patch_table, .sdAnnotate(y, patch_shape, "patch", patch_ids),
+                sync = FALSE)
 }
 
 
@@ -735,7 +775,7 @@ patchDE.sd <- function(
     # patchDE() wraps its output when residuals are requested
     if (return_residuals) {
         SummarizedExperiment::assay(sce, residual_assay) <- t(de_res$residuals)
-        spatialdataR::table(sd, table) <- sce
+        sd <- .sdSetTable(sd, table, sce)
         de_res <- de_res$de
     }
 
@@ -764,8 +804,7 @@ patchDE.sd <- function(
         predictors = predictors,
         patches = colnames(ests)
     )
-    spatialdataR::table(sd, patch_table) <- patch_sce
-    sd
+    .sdSetTable(sd, patch_table, patch_sce)
 }
 
 #' Meta-analyse patch-level differential expression across an embedding
@@ -963,8 +1002,7 @@ patchMetaAnalysis.sd <- function(
     S4Vectors::metadata(patch_sce)$SpaceMosaic$subgroups_summary <-
         subgroups_summary
 
-    spatialdataR::table(sd, patch_table) <- patch_sce
-    sd
+    .sdSetTable(sd, patch_table, patch_sce)
 }
 
 #' Moran's I test on a SpatialData object
@@ -1098,7 +1136,6 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
         p_adjust_method = p_adjust_method,
         adjustment_scope = adjustment_scope
     )
-    spatialdataR::table(sd, patch_table) <- patch_sce
-    sd
+    .sdSetTable(sd, patch_table, patch_sce)
 }
 
