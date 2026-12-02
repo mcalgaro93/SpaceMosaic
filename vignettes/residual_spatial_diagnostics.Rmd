@@ -27,6 +27,31 @@ library(tidytext)
 library(patchwork)
 ```
 
+# Take-home messages {-}
+
+- **Check what the model leaves unexplained.** Spatial patterns in residuals
+  (the differences between observed and fitted values) can reveal tissue
+  organization that the model has not captured. Overall summaries and cell-level
+  maps help identify where these patterns occur.
+- **Accounting for tissue context can improve the analysis.** Including relevant
+  spatial features can reduce unexplained patterns and change estimated
+  biological associations. Revise the model only with a specific biological
+  rationale, accepting that some residual structure may remain: repeated
+  adaptation to the same data risks overfitting.
+- **Check whether conclusions hold across spatial scales.** Results can depend
+  on how the tissue is divided into regions and how neighboring cells are
+  defined. Compare several reasonable settings; smaller regions can leave less
+  information for detecting spatial patterns.
+- **Match the response to the extent of the problem.** If a residual pattern is
+  driven by only a few cells, inspect their quality, location, and influence
+  before adding model complexity. A small cluster alone establishes neither a
+  technical problem nor a need to revise the model.
+- **Better diagnostics support, but do not validate, biological conclusions.**
+  A lack of detected residual structure does not prove that a model is correct.
+  Incomplete tissue annotations and approximate statistical tests remain
+  limitations; use improved annotations and independent data to strengthen
+  interpretation.
+
 # Introduction
 
 Assessing residual spatial autocorrelation within each patch, to identify
@@ -560,6 +585,18 @@ ggplot(patch_data, aes(x = n_cells, y = x_sd)) +
     )
 ```
 
+## Main findings {-}
+
+- **Main result.** Residual spatial structure is concentrated in a subset of
+  patch-gene pairs despite patch medians of $\Delta I$ near zero. Fos is a
+  recurring example across multiple patches.
+- **Interpretive limit.** The data-derived screening threshold does not establish
+  significance, and OLS p-values remain approximate for this workflow. Elevated
+  $\Delta I$ flags unexplained structure without identifying its cause.
+- **Next step.** Prioritize candidates using upper-tail summaries alongside
+  adjusted Moran tests, then inspect their residual maps rather than relying
+  on patch averages.
+
 # Local Moran’s I
 
 While global Moran’s I summarizes residual spatial autocorrelation for an entire
@@ -798,6 +835,18 @@ residual spatial autocorrelation.
 
 Interestingly, the other patches show localized clusters of high residuals
 (e.g. patches 43, 27) or dispersed high residuals (e.g. patches 15, 54).
+
+## Main findings {-}
+
+- **Main result.** Cell-level maps distinguish localized Fos residual clusters
+  in patches 43 and 27 from more dispersed high residuals in patches 15 and 54,
+  revealing patterns that a patch-level statistic cannot locate.
+- **Interpretive limit.** Residual–lag quadrants describe spatial patterns;
+  their colors alone imply neither significance nor a biological mechanism.
+  Local OLS tests provide approximate, exploratory evidence.
+- **Next step.** Compare the flagged regions with tissue annotations and candidate
+  covariates to guide model revision. Apply multiple-testing correction across
+  the full local analysis before selecting regions for display.
 
 # Neighbor and patch size effects
 
@@ -1965,6 +2014,20 @@ size. This is consistent with the observation that the median $\Delta I$
 decreases as the number of patches increases. This is compatible with
 smaller-patch regressions absorbing broader spatial structure, although changes
 in the graph and test power may also contribute.
+
+## Main findings {-}
+
+- **Main result.** Larger neighborhoods and more, smaller patches attenuate
+  upper-tail $\Delta I$ here. Top-ranked patch-gene pairs are less concordant
+  across neighborhood sizes as the number of patches increases.
+- **Interpretive limit.** Lower residual autocorrelation does not establish a
+  better model: smaller patches also have fewer cells and more non-testable
+  pairs. Changing the partition changes the regressions; changing `k` changes
+  only the diagnostic graph. Configuration-specific screening counts are not
+  directly comparable measures of improvement.
+- **Next step.** Identify patterns that persist in the same tissue regions across
+  settings, comparing $\Delta I$ on common scales and reporting testable-pair
+  coverage. Treat scale-sensitive candidates as requiring further investigation.
 
 # Moran's I and effect size
 
@@ -3817,6 +3880,47 @@ model. Covariate adjustment can move some associations into this quadrant,
 remove evidence for others, or leave residual structure among the retained
 associations. Changing `k` can alter their diagnostic classification without
 changing the fitted coefficient or its association p-value.
+
+## Model refinement and overfitting
+
+The model extensions explored here were motivated by patterns observed in the
+same dataset. Their evaluation is therefore exploratory: improved diagnostics
+may partly reflect adaptation to these data, and the reported p-values do not
+account for this model-selection process. Comparing spatial scales assesses
+sensitivity, but does not provide independent validation. Before further
+comparisons, define a limited set of biologically motivated candidate models
+and evaluation criteria, and report the alternatives examined. Validate the
+selected model on independent samples where possible; without such validation,
+conclusions remain provisional.
+
+Model refinement should have a specific biological rationale, while accepting
+that some residual spatial structure may remain. Distinguish widespread,
+persistent patterns from signals concentrated in only a few cells. In the latter
+case, first inspect cell quality, location, and influence on the diagnostics and
+estimated associations. Technical variability or a localized biological feature
+may call for targeted investigation rather than additional model complexity;
+the number of cells alone cannot distinguish these explanations. Excluding cells
+requires independent quality criteria, rather than their contribution to an
+unfavorable diagnostic. The aim is an interpretable, adequately supported model,
+rather than the elimination of every residual pattern.
+
+## Main findings {-}
+
+- **Main result.** Adding fibroblast- and stem-cell proximity reduces upper-tail
+  $\Delta I$ and the fraction of significant Moran tests in all nine settings,
+  while some associations with immune proximity lose significance and others
+  remain or emerge. Residual structure persists, including a localized Fos
+  cluster after adjustment.
+- **Interpretive limit.** These distances are proxies, and improved diagnostics
+  do not prove that confounding has been removed. Model refinement and evaluation
+  used the same data, risking overfitting; the reported p-values do not account
+  for model selection. Residual autocorrelation does not establish coefficient
+  bias, and a non-significant Moran test does not establish independence.
+- **Next step.** Prioritize associations supported across partitions and examine
+  the quality and influence of cells driving remaining patterns. Limit further
+  revisions to biologically motivated alternatives, accept that some residual
+  structure may remain, and seek independent validation rather than repeatedly
+  adapting the model to eliminate every diagnostic flag.
 
 # Session information
 
