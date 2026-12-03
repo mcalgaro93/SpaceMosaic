@@ -359,54 +359,45 @@ if (rerun || !file.exists(result_path)) {
   }
 }
 s <- study$summary
-is_pipeline <- function(z) (z$scenario == "Gaussian" & z$method == "limma_robust_trend") |
-                          (z$scenario == "Pearson" & z$method == "limma_robust")
 select_rows <- function(scenario, n, k, de, method) s[s$variant=="baseline" &
   s$scenario==scenario & s$n==n & s$coefficients==k & s$de_fraction==de & s$method==method, ]
 pct <- function(x) sprintf("%.1f%%", 100*x)
 interval <- function(x,se) sprintf("%+.1f pp [%.1f, %.1f]",100*x,100*(x-1.96*se),100*(x+1.96*se))
-primary <- s[s$variant=="baseline" & (s$method=="hasty" | is_pipeline(s)), ]
-primary$backend <- ifelse(primary$method=="hasty", "hastyDE", "limmaDE (pipeline settings)")
-primary$model <- paste0(primary$coefficients, " coefficients (including intercept)")
-palette <- c("hastyDE"="#2864A5", "limmaDE (pipeline settings)"="#D65F25")
+# Keep the same method order, colour and line type in every simulation plot.
+plot_methods <- c("hasty","limma_plain","limma_robust","limma_trend","limma_robust_trend")
+curve_labels <- c("hastyDE","limma: EB","limma: EB + robust",
+                  "limma: EB + trend","limma: EB + robust + trend")
+curve_colours <- setNames(c("#2864A5",rep("#D65F25",4)),plot_methods)
+curve_types <- setNames(c("solid","solid","dashed","dotted","dotdash"),plot_methods)
+plot_data <- s[s$variant=="baseline" & s$method %in% plot_methods, ]
+plot_data$method <- factor(plot_data$method,levels=plot_methods)
+plot_data$model <- paste0(plot_data$coefficients," coefficients (including intercept)")
+power_data <- plot_data[plot_data$de_fraction==0.1, ]
+null_data <- plot_data[plot_data$de_fraction==0, ]
 
-power_data <- primary[primary$de_fraction==0.1, ]
-power_plot <- ggplot(power_data, aes(n,power,colour=backend,group=backend)) +
-  geom_ribbon(aes(ymin=pmax(0,power-1.96*power_mcse), ymax=pmin(1,power+1.96*power_mcse),
-                  fill=backend), alpha=0.12,colour=NA) +
-  geom_line(linewidth=0.8) + geom_point(size=2) + facet_grid(scenario~model) +
-  scale_x_log10(breaks=sizes) + scale_colour_manual(values=palette) + scale_fill_manual(values=palette) +
-  labs(title="Detection power at nominal BH FDR 5%", x="Cells per patch", y="Power",
-       colour=NULL, fill=NULL, caption="Shading: ±1.96 Monte Carlo SE across independent patches.") +
-  theme(legend.position="bottom")
-fdr_plot <- ggplot(power_data,aes(n,fdp,colour=backend,group=backend)) +
-  geom_hline(yintercept=0.05,linetype=2,colour="grey35") +
-  geom_ribbon(aes(ymin=pmax(0,fdp-1.96*fdp_mcse),ymax=pmin(1,fdp+1.96*fdp_mcse),
-                  fill=backend),alpha=0.12,colour=NA) +
-  geom_line(linewidth=0.8) + geom_point(size=2) + facet_grid(scenario~model) +
-  scale_x_log10(breaks=sizes) + scale_colour_manual(values=palette) + scale_fill_manual(values=palette) +
-  labs(title="Empirical FDR in the power simulations (10% DE genes)",
-       x="Cells per patch",y="Mean false-discovery proportion",colour=NULL,fill=NULL,
-       caption="Shading: ±1.96 Monte Carlo SE. Dashed line: nominal BH FDR 5%.") +
-  theme(legend.position="bottom",plot.margin=margin(16,16,16,16),
-        plot.title=element_text(size=16,lineheight=1.2,margin=margin(b=12)),
-        strip.background=element_rect(fill="grey85",colour="grey35"),
-        strip.text.x.top=element_text(size=10,colour="black"),
-        strip.text.y.right=element_text(size=10,colour="black",angle=-90))
-null_data <- primary[primary$de_fraction==0, ]
-null_plot <- ggplot(null_data,aes(n,fdp,colour=backend,group=backend)) +
-  geom_hline(yintercept=0.05,linetype=2,colour="grey35") +
-  geom_errorbar(aes(ymin=any_discovery_low,ymax=any_discovery_high),width=0.025) +
-  geom_line(linewidth=0.8) + geom_point(size=2) + facet_grid(scenario~model) +
-  scale_x_log10(breaks=sizes) + scale_colour_manual(values=palette) +
-  labs(title="Global-null FDR: probability of any BH discovery", x="Cells per patch", y="Probability",
-       colour=NULL,caption="All tested effects are null. Exact binomial 95% intervals. Dashed line: nominal 5%.") +
-  theme(legend.position="bottom",
-        plot.margin=margin(16,16,16,16),
-        plot.title=element_text(size=16,lineheight=1.2,margin=margin(b=12)),
-        strip.background=element_rect(fill="grey85",colour="grey35"),
-        strip.text.x.top=element_text(size=10,colour="black"),
-        strip.text.y.right=element_text(size=10,colour="black",angle=-90))
+comparison_plot <- function(data,metric,title,y_label,caption,nominal=FALSE) {
+  p <- ggplot(data,aes(n,.data[[metric]],colour=method,linetype=method,group=method))
+  if(nominal) p <- p + geom_hline(yintercept=0.05,linetype="dashed",colour="grey45")
+  p + geom_line(linewidth=0.85) + geom_point(size=1.7) + facet_grid(scenario~model) +
+    scale_x_log10(breaks=sizes) +
+    scale_colour_manual(values=curve_colours,breaks=plot_methods,labels=curve_labels,drop=FALSE) +
+    scale_linetype_manual(values=curve_types,breaks=plot_methods,labels=curve_labels,drop=FALSE) +
+    labs(title=title,x="Cells per patch",y=y_label,colour=NULL,linetype=NULL,caption=caption) +
+    guides(colour=guide_legend(nrow=2,byrow=TRUE,
+             override.aes=list(linetype=unname(curve_types))),linetype="none") +
+    theme(legend.position="bottom",legend.key.width=grid::unit(1.6,"cm"),
+          legend.text=element_text(size=10),plot.margin=margin(16,16,16,16),
+          plot.title=element_text(size=16,lineheight=1.2,margin=margin(b=12)),
+          strip.background=element_rect(fill="grey85",colour="grey35"),
+          strip.text.x.top=element_text(size=10,colour="black"),
+          strip.text.y.right=element_text(size=10,colour="black",angle=-90))
+}
+power_plot <- comparison_plot(power_data,"power","Detection power at nominal BH FDR 5%","Power",
+  "10% DE genes. Curves show point estimates; overlapping curves indicate agreement.")
+fdr_plot <- comparison_plot(power_data,"fdp","Empirical FDR in the power simulations (10% DE genes)",
+  "Mean false-discovery proportion","Dashed grey line: nominal BH FDR 5%.",nominal=TRUE)
+null_plot <- comparison_plot(null_data,"fdp","Global-null FDR: probability of any BH discovery", "Probability",
+  "All tested effects are null. Dashed grey line: nominal BH FDR 5%.",nominal=TRUE)
 for (name in c("power","empirical_fdr","global_null_fdr")) {
   plot <- switch(name,power=power_plot,empirical_fdr=fdr_plot,global_null_fdr=null_plot)
   ggsave(file.path(out_dir,paste0(name,".png")),plot,width=11,height=6.5,dpi=180)
@@ -493,7 +484,9 @@ knitr::kable(z,digits=4,row.names=FALSE)
 - **Gaussian expression:** direct linear-model simulations with independent normal errors and heterogeneous gene variances. This approximates continuous expression, rather than actual log-transformed counts.
 - **NB-derived Pearson residuals:** negative-binomial counts followed by the package's Pearson transformation. This is a different generating model, not an isolated preprocessing comparison.
 
-**Methods:** unchanged hastyDE versus limmaDE with `robust=TRUE`; `trend=TRUE` for Gaussian expression and `FALSE` for Pearson. Additional runs separate moderation, `robust`, and `trend`. Every configuration checks its first replicate against the public limmaDE wrapper. BH correction is at nominal 5%, within each patch and exposure coefficient.
+**Methods:** the three simulation plots show unchanged hastyDE and all four combinations of `robust` and `trend` for Gaussian expression. Pearson uses `trend=FALSE`, with `robust=FALSE` or `TRUE`. In the legends, **EB** means both options are off; **+ robust** and **+ trend** enable the respective options. Every configuration checks its first replicate against the public limmaDE wrapper. BH correction is at nominal 5%, within each patch and exposure coefficient.
+
+Blue denotes hastyDE; orange denotes limma, with line types identifying its settings. To avoid clutter, the plots omit uncertainty bands and error bars. Monte Carlo SEs and exact global-null intervals remain in `results.rds`.
 
 ## Power improves in some small patches
 
@@ -503,7 +496,7 @@ Power is **TP / (TP + FN)**: the fraction of truly DE genes detected after BH co
 image("power")
 ```
 
-**Example: 12 cells, 2 coefficients, 10% DE genes.**
+**Example: 12 cells, 2 coefficients, 10% DE genes.** This numerical example uses limma with `robust=TRUE`, and `trend=TRUE` for Gaussian or `FALSE` for Pearson.
 
 ```{r example-table, results='asis'}
 knitr::kable(example)
@@ -525,7 +518,7 @@ Under the **global null**, every tested exposure effect is zero. FDR then equals
 image("global_null_fdr")
 ```
 
-With **6 cells and 5 coefficients (1 residual df)**, limma's empirical FDR is **`r pct(tiny$fdp)`** with 10% DE genes (approximate 95% Monte Carlo interval `r pct(tiny$fdp-1.96*tiny$fdp_mcse)`–`r pct(tiny$fdp+1.96*tiny$fdp_mcse)`). Under the global null it reaches **`r pct(tiny_null$fdp)`** (exact 95% interval `r pct(tiny_null$any_discovery_low)`–`r pct(tiny_null$any_discovery_high)`), versus **`r pct(select_rows("Pearson",6,5,0,"hasty")$fdp)`** for hastyDE. More discoveries in that regime do not establish better inference.
+With **6 cells and 5 coefficients (1 residual df)**, limma with `robust=TRUE, trend=FALSE` has empirical FDR **`r pct(tiny$fdp)`** with 10% DE genes (approximate 95% Monte Carlo interval `r pct(tiny$fdp-1.96*tiny$fdp_mcse)`–`r pct(tiny$fdp+1.96*tiny$fdp_mcse)`). Under the global null it reaches **`r pct(tiny_null$fdp)`** (exact 95% interval `r pct(tiny_null$any_discovery_low)`–`r pct(tiny_null$any_discovery_high)`), versus **`r pct(select_rows("Pearson",6,5,0,"hasty")$fdp)`** for hastyDE. Without `robust`, global-null FDR is also inflated (`r pct(select_rows("Pearson",6,5,0,"limma_plain")$fdp)`). With 6 cells and **2 coefficients**, however, EB alone is near nominal (`r pct(select_rows("Pearson",6,2,0,"limma_plain")$fdp)`), while robust EB reaches `r pct(select_rows("Pearson",6,2,0,"limma_robust")$fdp)`. Inflation therefore depends on residual df and moderation settings; more discoveries do not establish better inference.
 
 A plausible explanation is model mismatch: the transformation uses a Poisson variance scale for NB counts and need not produce Gaussian, homoskedastic regression errors. With very few residual df, moderation may yield miscalibrated extreme p-values. **The simulation does not isolate the cause.**
 
