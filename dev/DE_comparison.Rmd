@@ -19,11 +19,8 @@ result_path <- file.path(out_dir, "results.rds")
 # Keep the original real-data example as a historical snapshot, separate from
 # the simulations. It also accompanies fresh simulations in another directory.
 canonical_results <- file.path(project_root, "dev/runs/DE_comparison/results.rds")
-snapshot_path <- if(file.exists(result_path)) result_path else canonical_results
+snapshot_path <- if(file.exists(canonical_results)) canonical_results else result_path
 mouse_colon <- if(file.exists(snapshot_path)) readRDS(snapshot_path)$mouse_colon else NULL
-if (is.null(mouse_colon) && file.exists(canonical_results)) {
-  mouse_colon <- readRDS(canonical_results)$mouse_colon
-}
 if (is.null(mouse_colon)) stop("Restore the checked-in results.rds containing the original mouse-colon example.")
 n_reps <- as.integer(Sys.getenv("SPACEMOSAIC_DE_REPS", "200"))
 stopifnot(is.finite(n_reps), n_reps >= 2L)
@@ -382,6 +379,20 @@ power_plot <- ggplot(power_data, aes(n,power,colour=backend,group=backend)) +
   labs(title="Detection power at nominal BH FDR 5%", x="Cells per patch", y="Power",
        colour=NULL, fill=NULL, caption="Shading: ±1.96 Monte Carlo SE across independent patches.") +
   theme(legend.position="bottom")
+fdr_plot <- ggplot(power_data,aes(n,fdp,colour=backend,group=backend)) +
+  geom_hline(yintercept=0.05,linetype=2,colour="grey35") +
+  geom_ribbon(aes(ymin=pmax(0,fdp-1.96*fdp_mcse),ymax=pmin(1,fdp+1.96*fdp_mcse),
+                  fill=backend),alpha=0.12,colour=NA) +
+  geom_line(linewidth=0.8) + geom_point(size=2) + facet_grid(scenario~model) +
+  scale_x_log10(breaks=sizes) + scale_colour_manual(values=palette) + scale_fill_manual(values=palette) +
+  labs(title="Empirical FDR in the power simulations (10% DE genes)",
+       x="Cells per patch",y="Mean false-discovery proportion",colour=NULL,fill=NULL,
+       caption="Shading: ±1.96 Monte Carlo SE. Dashed line: nominal BH FDR 5%.") +
+  theme(legend.position="bottom",plot.margin=margin(16,16,16,16),
+        plot.title=element_text(size=16,lineheight=1.2,margin=margin(b=12)),
+        strip.background=element_rect(fill="grey85",colour="grey35"),
+        strip.text.x.top=element_text(size=10,colour="black"),
+        strip.text.y.right=element_text(size=10,colour="black",angle=-90))
 null_data <- primary[primary$de_fraction==0, ]
 null_plot <- ggplot(null_data,aes(n,fdp,colour=backend,group=backend)) +
   geom_hline(yintercept=0.05,linetype=2,colour="grey35") +
@@ -396,8 +407,8 @@ null_plot <- ggplot(null_data,aes(n,fdp,colour=backend,group=backend)) +
         strip.background=element_rect(fill="grey85",colour="grey35"),
         strip.text.x.top=element_text(size=10,colour="black"),
         strip.text.y.right=element_text(size=10,colour="black",angle=-90))
-for (name in c("power","global_null_fdr")) {
-  plot <- if(name=="power") power_plot else null_plot
+for (name in c("power","empirical_fdr","global_null_fdr")) {
+  plot <- switch(name,power=power_plot,empirical_fdr=fdr_plot,global_null_fdr=null_plot)
   ggsave(file.path(out_dir,paste0(name,".png")),plot,width=11,height=6.5,dpi=180)
 }
 
@@ -412,8 +423,25 @@ example <- do.call(rbind,lapply(c("Gaussian","Pearson"),function(scenario) {
 }))
 tiny <- select_rows("Pearson",6,5,0.1,"limma_robust")
 tiny_null <- select_rows("Pearson",6,5,0,"limma_robust")
-null_plain <- select_rows("Pearson",6,2,0,"limma_plain")
-null_robust <- select_rows("Pearson",6,2,0,"limma_robust")
+option_cases <- data.frame(scenario=c("Gaussian","Gaussian","Pearson"),
+  variant=c("hypervariable","mean_variance_trend","baseline"),
+  n=c(12,12,6),coefficients=2,de_fraction=c(0.1,0.1,0))
+option_methods <- list(c("limma_plain","limma_robust"),
+                       c("limma_robust","limma_robust_trend"),
+                       c("limma_plain","limma_robust"))
+method_labels <- c(limma_plain="EB",limma_robust="EB + robust",
+                   limma_robust_trend="EB + robust + trend")
+option_table <- do.call(rbind,lapply(seq_len(nrow(option_cases)),function(i) {
+  cfg <- option_cases[i, ]
+  z <- s[s$scenario==cfg$scenario & s$variant==cfg$variant & s$n==cfg$n &
+         s$coefficients==cfg$coefficients & s$de_fraction==cfg$de_fraction &
+         s$method %in% option_methods[[i]], ]
+  z <- z[match(option_methods[[i]],z$method), ]
+  label <- c("Gaussian: hypervariable genes","Gaussian: mean–variance trend","Pearson: baseline")[i]
+  data.frame(Scenario=label,`Cells / coefficients`=paste(cfg$n,cfg$coefficients,sep=" / "),
+    `DE genes`=sprintf("%.0f%%",100*cfg$de_fraction),Moderation=unname(method_labels[z$method]),
+    Power=ifelse(is.finite(z$power),pct(z$power),"n/a"),FDR=pct(z$fdp),check.names=FALSE)
+}))
 image <- function(name) {
   folder <- if(name=="mouse_colon_comparison") dirname(canonical_results) else out_dir
   knitr::include_graphics(file.path(folder,paste0(name,".png")),auto_pdf=FALSE,rel_path=FALSE)
@@ -440,6 +468,19 @@ Effects and residuals agreed within numerical precision (maximum differences `r 
 ```{r mouse-colon, results='asis', out.width='100%'}
 image("mouse_colon_comparison")
 ```
+
+<details>
+<summary>Gene–patch examples: effects, standard errors and p-values</summary>
+
+Original top 10 pairs crossing the **nominal p < 0.05** threshold with only one method, ordered by the smaller p-value. Values retain the original four-decimal precision. These selected examples illustrate changes in uncertainty; they do not establish which method is more accurate.
+
+```{r mouse-colon-examples, results='asis'}
+z <- mouse_colon$discordant_examples[,c("gene","patch","effect","hasty_se","limma_se","hasty_p","limma_p")]
+names(z) <- c("Gene","Patch","Effect","hasty SE","limma SE","hasty p","limma p")
+knitr::kable(z,digits=4,row.names=FALSE)
+```
+
+</details>
 
 **Why stress-test next?** The real-data comparison showed broadly similar results in relatively large patches, but offered no ground truth to assess power or false discoveries. This motivated repeated simulations with known effects, especially in much smaller patches where moderation might matter most.
 
@@ -470,6 +511,12 @@ knitr::kable(example)
 
 Intervals describe Monte Carlo uncertainty in the paired power difference, in percentage points. Empirical FDR is the mean false-discovery proportion across replicate patches, assigning zero when there are no discoveries.
 
+**FDR in the same simulations (10% DE genes).** The power gain must be assessed alongside the rate of false discoveries below; the global-null check that follows addresses a separate, no-signal setting.
+
+```{r empirical-fdr, results='asis', out.width='100%'}
+image("empirical_fdr")
+```
+
 ## Extreme Pearson patches fail calibration
 
 Under the **global null**, every tested exposure effect is zero. FDR then equals the probability of at least one BH discovery. This tests calibration without any true signal.
@@ -484,9 +531,22 @@ A plausible explanation is model mismatch: the transformation uses a Poisson var
 
 ## What else matters?
 
-- **Options:** `robust` and `trend` add no consistent benefit across these scenarios. For example, Pearson global-null FDR at 6 cells and 2 coefficients is `r pct(null_plain$fdp)` without `robust`, versus `r pct(null_robust$fdp)` with it. This concerns these settings, not a general failure of limma.
+- **Options:** `robust` and `trend` add no consistent benefit across these scenarios. The table below contrasts power and FDR, including a case where `robust` worsens calibration. This concerns these settings, not a general failure of limma.
 - **Numerics:** the current hastyDE solver can produce negative residual variances with large offsets, discard results under collinearity, and fail for a single gene with multiple predictors. Limma's wrapper also has edge cases, including undefined residuals with aliased predictors and errors with no residual df. Ordinary OLS fitted through limma provides a diagnostic reference, not a new hastyDE implementation.
 - **Cost:** limma adds fitting and moderation overhead. Tiny sparse timing inputs with mostly zero-variance genes can fail empirical Bayes estimation; failures are not counted as fast fits.
+
+<details>
+<summary>What do robust and trend add?</summary>
+
+Selected paired comparisons; all methods below use empirical Bayes moderation. Coefficients include the intercept. With 0% DE, power is undefined and FDR is the probability of any discovery.
+
+```{r option-table, results='asis'}
+knitr::kable(option_table,row.names=FALSE)
+```
+
+The trend can help when a mean–variance relationship exists; neither option improves results uniformly across the tested conditions. Full aggregates and paired Monte Carlo uncertainty remain in `results.rds`.
+
+</details>
 
 ## Limits and next steps
 
@@ -502,14 +562,7 @@ Gaussian gene baselines follow N(5,1), log(SD) follows N(0,0.5²), and true expo
 Sensitivity scenarios cover constant Gaussian variance, a mean–variance trend, 5% hypervariable genes, equal count depths, and sparse counts. All-zero genes remain in the testing family. Undefined p-values count as non-discoveries and their rates remain in the compact results.
 
 ```{r supporting-checks, results='asis'}
-cat("**Option contrasts: Gaussian, 12 cells, 2 coefficients, 10% DE.**\n\n")
-z <- study$contrasts[study$contrasts$scenario=="Gaussian" & study$contrasts$n==12 &
-  study$contrasts$coefficients==2 & study$contrasts$de_fraction==0.1 &
-  ((study$contrasts$variant=="hypervariable" & study$contrasts$reference=="limma_plain") |
-   (study$contrasts$variant=="mean_variance_trend" & study$contrasts$reference=="limma_robust")), ]
-print(knitr::kable(data.frame(Scenario=z$variant,Reference=z$reference,Method=z$method,
-  `Paired power gain [95% MC interval]`=interval(z$power_delta,z$power_delta_mcse),check.names=FALSE)))
-cat("\n\n**Timing examples: 16 cells, 2 coefficients.**\n\n")
+cat("**Timing examples: 16 cells, 2 coefficients.**\n\n")
 t <- study$timings
 z <- t[t$n==16 & t$coefficients==2, ]
 z <- aggregate(elapsed_seconds~genes+input+method,z,median,na.action=na.pass)

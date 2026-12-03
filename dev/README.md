@@ -29,7 +29,7 @@ This folder is for ad hoc method development and tuning experiments.
   and concise findings. Read `runs/DE_comparison/report.html`.
   The checked-in `results.rds` contains compact aggregates and uncertainty
   estimates and the original real-data summary. The only separate figures are
-  the mouse-colon comparison, power and global-null FDR PNGs.
+  the mouse-colon comparison, power, empirical FDR and global-null FDR PNGs.
   Render without rerunning simulations (requires knitr, markdown, ggplot2,
   Matrix, limma and its robust-estimation dependencies; no Pandoc):
 
