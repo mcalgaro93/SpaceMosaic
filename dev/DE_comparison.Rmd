@@ -1,5 +1,5 @@
 ---
-title: "hastyDE vs limmaDE: small-patch stress test"
+title: "hastyDE vs limmaDE: real data and simulations"
 output: markdown::html_format
 ---
 
@@ -16,6 +16,15 @@ if (!grepl("^/", out_dir)) out_dir <- file.path(project_root, out_dir)
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 cache_dir <- file.path(out_dir, ".cache")
 result_path <- file.path(out_dir, "results.rds")
+# Keep the original real-data example as a historical snapshot, separate from
+# the simulations. It also accompanies fresh simulations in another directory.
+canonical_results <- file.path(project_root, "dev/runs/DE_comparison/results.rds")
+snapshot_path <- if(file.exists(result_path)) result_path else canonical_results
+mouse_colon <- if(file.exists(snapshot_path)) readRDS(snapshot_path)$mouse_colon else NULL
+if (is.null(mouse_colon) && file.exists(canonical_results)) {
+  mouse_colon <- readRDS(canonical_results)$mouse_colon
+}
+if (is.null(mouse_colon)) stop("Restore the checked-in results.rds containing the original mouse-colon example.")
 n_reps <- as.integer(Sys.getenv("SPACEMOSAIC_DE_REPS", "200"))
 stopifnot(is.finite(n_reps), n_reps >= 2L)
 n_genes <- 1000L
@@ -341,6 +350,7 @@ run_study <- function() {
 rerun <- Sys.getenv("SPACEMOSAIC_DE_RERUN", "0") == "1"
 if (rerun || !file.exists(result_path)) {
   study <- run_study()
+  study$mouse_colon <- mouse_colon
   saveRDS(study, result_path, compress = "xz")
 } else {
   study <- readRDS(result_path)
@@ -404,8 +414,10 @@ tiny <- select_rows("Pearson",6,5,0.1,"limma_robust")
 tiny_null <- select_rows("Pearson",6,5,0,"limma_robust")
 null_plain <- select_rows("Pearson",6,2,0,"limma_plain")
 null_robust <- select_rows("Pearson",6,2,0,"limma_robust")
-image <- function(name) knitr::include_graphics(file.path(out_dir,paste0(name,".png")),
-                                             auto_pdf=FALSE,rel_path=FALSE)
+image <- function(name) {
+  folder <- if(name=="mouse_colon_comparison") dirname(canonical_results) else out_dir
+  knitr::include_graphics(file.path(folder,paste0(name,".png")),auto_pdf=FALSE,rel_path=FALSE)
+}
 ```
 
 <style>
@@ -418,6 +430,18 @@ summary { cursor:pointer; font-weight:bold; margin-top:20px; } pre { overflow:au
 </style>
 
 **Question:** Does variance moderation add enough value to retain limma alongside ordinary OLS?
+
+## Starting point: mouse-colon data
+
+Our first comparison used **`r mouse_colon$patches` epithelial patches (`r format(mouse_colon$cells,big.mark=",")` cells, `r mouse_colon$patch_size_min`–`r mouse_colon$patch_size_max` per patch) and `r mouse_colon$genes` genes**. Both methods used the same patches, Pearson residuals, and immune-neighbour density predictor (immune cells among the 100 nearest neighbours).
+
+Effects and residuals agreed within numerical precision (maximum differences `r format(mouse_colon$max_effect_difference,scientific=TRUE,digits=3)` and `r format(mouse_colon$max_residual_difference,scientific=TRUE,digits=3)`). Moderation changed standard errors, p-values, and gene rankings. At **unadjusted p < 0.05**, only `r mouse_colon$discordant_pairs` of `r format(mouse_colon$valid_pairs,big.mark=",")` valid gene–patch pairs (`r sprintf("%.2f%%",100*mouse_colon$discordant_pairs/mouse_colon$valid_pairs)`) crossed the threshold with just one backend: `r mouse_colon$hasty_only` with hastyDE and `r mouse_colon$limma_only` with limmaDE. These are descriptive nominal calls, not FDR-controlled discoveries.
+
+```{r mouse-colon, results='asis', out.width='100%'}
+image("mouse_colon_comparison")
+```
+
+**Why stress-test next?** The real-data comparison showed broadly similar results in relatively large patches, but offered no ground truth to assess power or false discoveries. This motivated repeated simulations with known effects, especially in much smaller patches where moderation might matter most.
 
 > **Recommendation:** Retain ordinary and moderated inference options. Limma improves power in some small-patch settings, but the smallest Pearson patches can lose FDR control. A shared stable fitting engine with optional moderation remains a future choice. Neither backend was modified.
 
@@ -499,6 +523,8 @@ cat("\n\nTimings use ",study$metadata$timing_batches," batches of ",study$metada
 
 The full configuration grid, aggregate metrics, paired differences, option contrasts, numerical diagnostics, timing records, model-source hashes, and session information are all in **results.rds**. It contains no per-replicate data. The maximum hasty-versus-unmoderated-reference exposure p-value difference in the nondegenerate simulation grid was `r format(study$metadata$max_p_error,scientific=TRUE,digits=3)`.
 
+The introductory mouse-colon section preserves the **original analysis**, rather than a new fit. Its summary and unchanged comparison figure were recovered from the original rendered report, with provenance hashes in `results.rds`. The [original analysis code at commit 1f966a9](https://github.com/mcalgaro93/SpaceMosaic/blob/1f966a9/dev/limmaDE_toy_report.Rmd) documents patch construction (100 requested patches, seed 123), eligibility (at least 30 cells and nonzero predictor variation), and global filtering (gene detection in at least 5% of epithelial cells). Its 49–177-cell patches do not establish calibration for the 6–16-cell simulation regime. PCA-derived neighbourhood context contributes to patch construction, so this descriptive example does not validate inference after patch selection.
+
 </details>
 
 <details>
@@ -510,7 +536,7 @@ From the repository root, render the checked-in results without rerunning simula
 Rscript -e "knitr::knit2html('dev/DE_comparison.Rmd', output='dev/runs/DE_comparison/report.html')"
 ```
 
-To recompute the study, prefix the same command with `SPACEMOSAIC_DE_RERUN=1`. Optional `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` control replication and the output directory. Runs with fewer than 20 replicates use a single timing batch as a smoke check. The original seed is `r study$metadata$seed` and the stored simulation date is `r study$metadata$run_date`.
+To recompute the simulations, prefix the same command with `SPACEMOSAIC_DE_RERUN=1`; the historical mouse-colon example stays unchanged. Optional `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` control replication and the output directory. Runs with fewer than 20 replicates use a single timing batch as a smoke check. The original seed is `r study$metadata$seed` and the stored simulation date is `r study$metadata$run_date`.
 
 Dependencies: R packages **knitr, markdown, ggplot2, Matrix, limma**, and limma's robust-estimation dependencies. Pandoc is not required. Intermediate checkpoints live in ignored **.cache/** directories. Changing the backend sources or simulation settings requires recomputing the results. After changing the simulation algorithm, increment its cache signature and rerun into a fresh output directory.
 

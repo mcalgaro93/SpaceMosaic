@@ -24,10 +24,12 @@ This folder is for ad hoc method development and tuning experiments.
   lightweight smoke checks. Set `SPACEMOSAIC_MORAN_PLOT` to use a different
   plot path; formal regression coverage remains in `tests/testthat/`.
 - DE_comparison.Rmd: the single report for the `hastyDE()` / `limmaDE()`
-  comparison. Includes the small-patch simulation, calibration and numerical
-  checks, and concise findings. Read `runs/DE_comparison/report.html`.
+  comparison. Introduces the original mouse-colon analysis and why it motivated
+  the small-patch simulation, then presents calibration and numerical checks
+  and concise findings. Read `runs/DE_comparison/report.html`.
   The checked-in `results.rds` contains compact aggregates and uncertainty
-  estimates; the only separate figures are power and global-null FDR PNGs.
+  estimates and the original real-data summary. The only separate figures are
+  the mouse-colon comparison, power and global-null FDR PNGs.
   Render without rerunning simulations (requires knitr, markdown, ggplot2,
   Matrix, limma and its robust-estimation dependencies; no Pandoc):
 
