@@ -41,7 +41,6 @@ This folder is for ad hoc method development and tuning experiments.
   `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` optionally select the
   replicate count and result directory. Defaults: 200 patches in each of
   86 settings, 1,000 genes, 6–64 cells, and 2 or 5 model coefficients.
-  Local checkpoints and superseded reports are ignored under `.cache/`.
 - runs/: optional outputs from local runs (CSV summaries, plots, notes).
 
 ## Usage Notes

@@ -6,7 +6,7 @@ output: markdown::html_format
 ```{r setup, include=FALSE}
 # One source for simulation, diagnostics, figures and the final report.
 # Default: render the checked-in compact results. Set SPACEMOSAIC_DE_RERUN=1
-# to recompute the study. Only local .cache/ files contain per-patch records.
+# to recompute the study. Per-patch records stay in memory until aggregation.
 suppressPackageStartupMessages(library(ggplot2))
 suppressPackageStartupMessages(library(Matrix))
 report_file <- normalizePath(knitr::current_input(dir = TRUE), mustWork = TRUE)
@@ -14,7 +14,6 @@ project_root <- normalizePath(file.path(dirname(report_file), ".."), mustWork = 
 out_dir <- Sys.getenv("SPACEMOSAIC_DE_OUT", file.path(project_root, "dev/runs/DE_comparison"))
 if (!grepl("^/", out_dir)) out_dir <- file.path(project_root, out_dir)
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-cache_dir <- file.path(out_dir, ".cache")
 result_path <- file.path(out_dir, "results.rds")
 # Keep the original real-data example as a historical snapshot, separate from
 # the simulations. It also accompanies fresh simulations in another directory.
@@ -314,27 +313,17 @@ benchmark <- function(n_batches = 7L, n_calls = 5L) {
 
 run_study <- function() {
   grid <- make_grid()
-  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
-  signature <- list(simulation_version = 1L, n_reps = n_reps, n_genes = n_genes,
-                    seed = base_seed, backend_hashes = backend_hashes)
   patches <- vector("list", nrow(grid))
   for (i in seq_len(nrow(grid))) {
     cfg <- grid[i, ]; rownames(cfg) <- NULL
-    checkpoint <- file.path(cache_dir, sprintf("checkpoint_%03d.rds", i))
-    saved <- if(file.exists(checkpoint)) readRDS(checkpoint) else NULL
-    if (!is.null(saved) && identical(saved$signature, signature) && identical(saved$config, cfg)) {
-      patches[[i]] <- saved$results
-    } else {
-      rows <- vector("list", n_reps)
-      for (r in seq_len(n_reps)) {
-        set.seed(base_seed + i * 10000L + r)
-        res <- fit_patch(simulate_patch(cfg), cfg, validate = r == 1L)
-        rows[[r]] <- cbind(cfg[rep(1L,nrow(res)), ,drop=FALSE], replicate=r,
-                          df_resid=cfg$n-cfg$coefficients, res, row.names=NULL)
-      }
-      patches[[i]] <- do.call(rbind, rows)
-      saveRDS(list(signature=signature, config=cfg, results=patches[[i]]), checkpoint)
+    rows <- vector("list", n_reps)
+    for (r in seq_len(n_reps)) {
+      set.seed(base_seed + i * 10000L + r)
+      res <- fit_patch(simulate_patch(cfg), cfg, validate = r == 1L)
+      rows[[r]] <- cbind(cfg[rep(1L,nrow(res)), ,drop=FALSE], replicate=r,
+                        df_resid=cfg$n-cfg$coefficients, res, row.names=NULL)
     }
+    patches[[i]] <- do.call(rbind, rows)
     message("Configuration ", i, "/", nrow(grid))
   }
   # Small runs are smoke checks, including one timing batch rather than seven.
@@ -348,7 +337,7 @@ rerun <- Sys.getenv("SPACEMOSAIC_DE_RERUN", "0") == "1"
 if (rerun || !file.exists(result_path)) {
   study <- run_study()
   study$mouse_colon <- mouse_colon
-  saveRDS(study, result_path, compress = "xz")
+  saveRDS(study,result_path,compress="xz")
 } else {
   study <- readRDS(result_path)
   if (!identical(study$schema_version, 1L)) stop("Unsupported results schema. Recompute the study.")
@@ -584,7 +573,7 @@ Rscript -e "knitr::knit2html('dev/DE_comparison.Rmd', output='dev/runs/DE_compar
 
 To recompute the simulations, prefix the same command with `SPACEMOSAIC_DE_RERUN=1`; the historical mouse-colon example stays unchanged. Optional `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` control replication and the output directory. Runs with fewer than 20 replicates use a single timing batch as a smoke check. The original seed is `r study$metadata$seed` and the stored simulation date is `r study$metadata$run_date`.
 
-Dependencies: R packages **knitr, markdown, ggplot2, Matrix, limma**, and limma's robust-estimation dependencies. Pandoc is not required. Intermediate checkpoints live in ignored **.cache/** directories. Changing the backend sources or simulation settings requires recomputing the results. After changing the simulation algorithm, increment its cache signature and rerun into a fresh output directory.
+Dependencies: R packages **knitr, markdown, ggplot2, Matrix, limma**, and limma's robust-estimation dependencies. Pandoc is not required. Simulations run in memory and save only the final aggregates to `results.rds`. An interrupted simulation must restart from the beginning. Changing the simulation code, backend sources, or simulation settings requires recomputing the results.
 
 [limma reference manual](https://bioc.r-universe.dev/limma/doc/manual.html).
 

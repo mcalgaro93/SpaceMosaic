@@ -446,7 +446,7 @@ summary { cursor:pointer; font-weight:bold; margin-top:20px; } pre { overflow:au
 <pre><code class="language-bash">Rscript -e &quot;knitr::knit2html('dev/DE_comparison.Rmd', output='dev/runs/DE_comparison/report.html')&quot;
 </code></pre>
 <p>To recompute the simulations, prefix the same command with <code>SPACEMOSAIC_DE_RERUN=1</code>; the historical mouse-colon example stays unchanged. Optional <code>SPACEMOSAIC_DE_REPS</code> and <code>SPACEMOSAIC_DE_OUT</code> control replication and the output directory. Runs with fewer than 20 replicates use a single timing batch as a smoke check. The original seed is 20261202 and the stored simulation date is 2026-12-02.</p>
-<p>Dependencies: R packages <strong>knitr, markdown, ggplot2, Matrix, limma</strong>, and limma’s robust-estimation dependencies. Pandoc is not required. Intermediate checkpoints live in ignored <strong>.cache/</strong> directories. Changing the backend sources or simulation settings requires recomputing the results. After changing the simulation algorithm, increment its cache signature and rerun into a fresh output directory.</p>
+<p>Dependencies: R packages <strong>knitr, markdown, ggplot2, Matrix, limma</strong>, and limma’s robust-estimation dependencies. Pandoc is not required. Simulations run in memory and save only the final aggregates to <code>results.rds</code>. An interrupted simulation must restart from the beginning. Changing the simulation code, backend sources, or simulation settings requires recomputing the results.</p>
 <p><a href="https://bioc.r-universe.dev/limma/doc/manual.html">limma reference manual</a>.</p>
 </details>
 </div>
