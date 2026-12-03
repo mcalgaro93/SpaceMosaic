@@ -12,3 +12,5 @@ src/*.so
 *.swo
 vignettes/*.html
 dev/runs/moran_toy_example.pdf
+DE_comparison.md
+dev/runs/DE_comparison/.cache/

@@ -23,23 +23,23 @@ This folder is for ad hoc method development and tuning experiments.
   gene-by-patch results, writes `dev/runs/moran_toy_example.pdf`, and performs
   lightweight smoke checks. Set `SPACEMOSAIC_MORAN_PLOT` to use a different
   plot path; formal regression coverage remains in `tests/testthat/`.
-- limmaDE_toy_report.Rmd: concise report explaining the research
-  question, rationale, simulation and real within-patch comparison of
-  `hastyDE()` and `limmaDE()`. The rendered HTML is written to
-  `dev/runs/limmaDE_toy_report.html`.
-- stress_small_patch_DE.R: reproducible Gaussian and count-derived Pearson
-  small-patch study, using the existing backends unchanged. By default runs
-  200 independent patches in each of 86 configurations (6–64 cells, 2 or 5
-  coefficients, all-null and 10% DE cases, plus variance/count sensitivities).
-  Separates ordinary OLS, empirical Bayes, robust and trend options; records
-  paired power, FDR, null calibration, numerical failures, and wrapper timings.
-  Set `SPACEMOSAIC_DE_REPS` or `SPACEMOSAIC_DE_OUT` to override the run size
-  or output directory. Matching checkpoints allow interrupted runs to resume.
-- render_small_patch_DE_report.R: turns the completed study into a
-  self-contained English HTML report, presentation tables, and an additional
-  global-null calibration plot without requiring Pandoc. Run after the stress
-  study; uses the same optional `SPACEMOSAIC_DE_OUT` directory. Default output:
-  `dev/runs/small_patch_DE_stress/report.html`, with PNG/SVG plots and CSV data.
+- DE_comparison.Rmd: the single report for the `hastyDE()` / `limmaDE()`
+  comparison. Includes the small-patch simulation, calibration and numerical
+  checks, and concise findings. Read `runs/DE_comparison/report.html`.
+  The checked-in `results.rds` contains compact aggregates and uncertainty
+  estimates; the only separate figures are power and global-null FDR PNGs.
+  Render without rerunning simulations (requires knitr, markdown, ggplot2,
+  Matrix, limma and its robust-estimation dependencies; no Pandoc):
+
+  ```sh
+  Rscript -e "knitr::knit2html('dev/DE_comparison.Rmd', output='dev/runs/DE_comparison/report.html')"
+  ```
+
+  Prefix the command with `SPACEMOSAIC_DE_RERUN=1` to recompute the study.
+  `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` optionally select the
+  replicate count and result directory. Defaults: 200 patches in each of
+  86 settings, 1,000 genes, 6–64 cells, and 2 or 5 model coefficients.
+  Local checkpoints and superseded reports are ignored under `.cache/`.
 - runs/: optional outputs from local runs (CSV summaries, plots, notes).
 
 ## Usage Notes
