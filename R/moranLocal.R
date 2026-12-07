@@ -102,6 +102,7 @@
 #'   are preserved. All cells of a non-finite patch-gene combination are flagged
 #'   rather than dropping individual cells and changing its graph.
 #'
+#' @inheritParams getMoranGlobal
 #' @seealso [getMoranGlobal()], [plotMoranResiduals()], [plotMoranLocal()], [plotMoranQuadrants()],
 #'   [plotMoranScatter()]
 #' @examples
@@ -125,7 +126,8 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
                           alternative = c("two.sided", "greater", "less"),
                           p_adjust_method = "BH",
                           adjustment_scope = c("global", "patch", "gene"),
-                          verbose = TRUE, df = NULL) {
+                          verbose = TRUE, df = NULL,
+                          BPPARAM = BiocParallel::SerialParam()) {
   # Preserve vector names before the shared preparation converts to a matrix.
   cell_ids <- if (is.null(dim(residuals))) names(residuals) else rownames(residuals)
   inputs <- .prepareMoranInputs(residuals, xy, patch, k, verbose)
@@ -153,8 +155,6 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
 
   patch_names <- inputs$patch_names
   if (anyNA(patch)) patch_names <- c(patch_names, NA_character_)
-  results <- vector("list", length(patch_names) * ncol(residuals))
-  result_index <- 0L
 
   if (verbose) {
     cli::cli_alert_info(sprintf(
@@ -165,10 +165,10 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
     cli::cli_alert_info(if (inference_method == "ols") {
       "Mode: analytical OLS inference (normal approximation)."
     } else "Mode: descriptive (no local tests).")
-    cli::cli_progress_bar("Local Moran diagnostics", total = length(patch_names))
   }
 
-  for (patch_name in patch_names) {
+  analyze_patch <- function(patch_name) {
+    patch_results <- vector("list", ncol(residuals))
     unassigned <- is.na(patch_name)
     cell_index <- if (unassigned) which(is.na(patch)) else which(patch == patch_name)
     n_cells <- length(cell_index)
@@ -243,8 +243,7 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
         }
       }
 
-      result_index <- result_index + 1L
-      results[[result_index]] <- data.frame(
+      patch_results[[gene_index]] <- data.frame(
         cell_index = cell_index, cell_id = cell_ids[cell_index],
         patch = patch_name, gene = colnames(residuals)[gene_index],
         x = xy[cell_index, 1], y = xy[cell_index, 2],
@@ -259,10 +258,11 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
         stringsAsFactors = FALSE
       )
     }
-    if (verbose) cli::cli_progress_update()
+    do.call(rbind, patch_results)
   }
 
-  if (verbose) cli::cli_progress_done()
+  results <- .moranApplyPatches(patch_names, analyze_patch, BPPARAM, verbose,
+                               "Local Moran diagnostics")
   out <- do.call(rbind, results)
   out <- out[order(match(out$gene, colnames(residuals)), out$cell_index), ]
   rownames(out) <- NULL

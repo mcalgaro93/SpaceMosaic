@@ -14,7 +14,8 @@ getMoranLocal.spe(
   p_adjust_method = "BH",
   adjustment_scope = c("global", "patch", "gene"),
   verbose = TRUE,
-  predictor_cols = NULL
+  predictor_cols = NULL,
+  BPPARAM = BiocParallel::SerialParam()
 )
 }
 \arguments{
@@ -51,6 +52,11 @@ adjusts separately per gene across its cells and patches.}
 used as predictors in the fitted regression, as in \code{\link[=patchDE.spe]{patchDE.spe()}}.
 Required for \code{inference_method = "ols"}; otherwise must be NULL. An empty
 character vector specifies an intercept-only model.}
+
+\item{BPPARAM}{A \link[BiocParallel:BiocParallelParam]{BiocParallel::BiocParallelParam} object controlling
+patch-level parallelization. Default serial execution. Set \code{RNGseed} in
+this object for reproducible permutations; \code{set.seed()} alone does not
+control the BiocParallel random streams.}
 }
 \value{
 The cell-level data frame described in \code{\link[=getMoranLocal]{getMoranLocal()}}.

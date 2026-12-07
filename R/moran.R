@@ -72,6 +72,10 @@
 #'   Use the same predictor values, factor levels and contrasts as in the fit.
 #'   An empty data frame with one row per observation specifies an intercept-only
 #'   model. Rank-deficient designs use their effective rank.
+#' @param BPPARAM A [BiocParallel::BiocParallelParam] object controlling
+#'   patch-level parallelization. Default serial execution. Set `RNGseed` in
+#'   this object for reproducible permutations; `set.seed()` alone does not
+#'   control the BiocParallel random streams.
 #' @param verbose Logical; show the number of gene-patch combinations, the
 #'   permutation workload, and a progress bar over patches. Default TRUE.
 #'
@@ -134,8 +138,8 @@
 #' getMoranGlobal(residuals, xy, k = 2)
 #'
 #' # Request permutation-based inference explicitly
-#' set.seed(1)
-#' getMoranGlobal(residuals, xy, k = 2, n_permutations = 19)
+#' getMoranGlobal(residuals, xy, k = 2, n_permutations = 19,
+#'   BPPARAM = BiocParallel::SerialParam(RNGseed = 1))
 #'
 #' # Supply the same predictor data frame used for fitting
 #' df <- data.frame(treatment = rep(0:1, 5))
@@ -150,7 +154,8 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
                       alternative = c("greater", "less", "two.sided"),
                       p_adjust_method = "BH",
                       adjustment_scope = c("global", "patch", "gene"),
-                      verbose = TRUE, df = NULL) {
+                      verbose = TRUE, df = NULL,
+                      BPPARAM = BiocParallel::SerialParam()) {
   inputs <- .prepareMoranInputs(residuals, xy, patch, k, verbose)
   residuals <- inputs$residuals
   patch <- inputs$patch
@@ -183,9 +188,6 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
     stop("p_adjust_method must be 'none' or a method supported by p.adjust().")
   }
 
-  results <- vector("list", length(patch_names))
-  result_index <- 0L
-
   if (verbose) {
     n_patches <- length(patch_names)
     n_genes <- ncol(residuals)
@@ -214,21 +216,12 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
         format(max_permuted, big.mark = ",", scientific = FALSE, trim = TRUE)
       ))
     }
-    cli::cli_progress_bar("Moran diagnostics", total = n_patches)
   }
 
-  for (patch_name in patch_names) {
+  analyze_patch <- function(patch_name) {
     cell_index <- which(!is.na(patch) & as.character(patch) == patch_name)
     n_cells <- length(cell_index)
     patch_residuals <- residuals[cell_index, , drop = FALSE]
-
-    if (verbose) {
-      cli::cli_progress_update(
-        inc = 0,
-        status = sprintf("patch %s (%d cells)", patch_name, n_cells),
-        force = TRUE
-      )
-    }
 
     # A graph cannot support global Moran's I with fewer than three nodes.
     if (n_cells >= 3L) {
@@ -251,8 +244,7 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
       patch_residuals, W, ols = ols,
       n_permutations = n_permutations, alternative = alternative, s0 = s0
     )
-    result_index <- result_index + 1L
-    results[[result_index]] <- data.frame(
+    data.frame(
       patch = patch_name,
       gene = colnames(residuals),
       n_cells = n_cells,
@@ -269,12 +261,10 @@ getMoranGlobal <- function(residuals, xy, patch = NULL, k = 10L,
       effective_k = effective_k,
       stringsAsFactors = FALSE
     )
-
-    if (verbose) cli::cli_progress_update()
   }
 
-  if (verbose) cli::cli_progress_done()
-
+  results <- .moranApplyPatches(patch_names, analyze_patch, BPPARAM, verbose,
+                               "Moran diagnostics")
   out <- do.call(rbind, results)
   rownames(out) <- NULL
   out$p_adjusted <- .adjustMoranPValues(

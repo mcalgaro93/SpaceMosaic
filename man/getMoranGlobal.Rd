@@ -15,7 +15,8 @@ getMoranGlobal(
   p_adjust_method = "BH",
   adjustment_scope = c("global", "patch", "gene"),
   verbose = TRUE,
-  df = NULL
+  df = NULL,
+  BPPARAM = BiocParallel::SerialParam()
 )
 }
 \arguments{
@@ -66,6 +67,11 @@ the model matrix is constructed with \code{~ .}, including an intercept.
 Use the same predictor values, factor levels and contrasts as in the fit.
 An empty data frame with one row per observation specifies an intercept-only
 model. Rank-deficient designs use their effective rank.}
+
+\item{BPPARAM}{A \link[BiocParallel:BiocParallelParam]{BiocParallel::BiocParallelParam} object controlling
+patch-level parallelization. Default serial execution. Set \code{RNGseed} in
+this object for reproducible permutations; \code{set.seed()} alone does not
+control the BiocParallel random streams.}
 }
 \value{
 A data frame with one row per gene and patch. Columns are ordered
@@ -160,8 +166,8 @@ residuals <- c(-2, -1, 0, 1, 2)
 getMoranGlobal(residuals, xy, k = 2)
 
 # Request permutation-based inference explicitly
-set.seed(1)
-getMoranGlobal(residuals, xy, k = 2, n_permutations = 19)
+getMoranGlobal(residuals, xy, k = 2, n_permutations = 19,
+  BPPARAM = BiocParallel::SerialParam(RNGseed = 1))
 
 # Supply the same predictor data frame used for fitting
 df <- data.frame(treatment = rep(0:1, 5))

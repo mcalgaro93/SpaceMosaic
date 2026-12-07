@@ -113,15 +113,13 @@ test_that("patchDE residuals feed reproducibly into getMoranGlobal", {
     verbose = FALSE
   )
 
-  set.seed(99)
   first <- getMoranGlobal(
     fit$residuals, xy, patch = patch, k = 2, n_permutations = 19,
-    verbose = FALSE
+    BPPARAM = BiocParallel::SerialParam(RNGseed = 99), verbose = FALSE
   )
-  set.seed(99)
   second <- getMoranGlobal(
     fit$residuals, xy, patch = patch, k = 2, n_permutations = 19,
-    verbose = FALSE
+    BPPARAM = BiocParallel::SerialParam(RNGseed = 99), verbose = FALSE
   )
 
   expect_identical(first, second)

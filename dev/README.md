@@ -28,10 +28,32 @@ This folder is for ad hoc method development and tuning experiments.
   statistic-only and single-patch end-to-end timings, checks numerical
   equivalence and invalid-input statuses, and saves timings, cumulative R
   allocation measurements and a plot under `dev/runs/moran_blocks_benchmark/`.
-- limmaDE_toy_report.Rmd: concise report explaining the research
-  question, rationale, simulation and real within-patch comparison of
-  `hastyDE()` and `limmaDE()`. The rendered HTML is written to
-  `dev/runs/limmaDE_toy_report.html`.
+- DE_comparison.Rmd: the single report for the `hastyDE()` / `limmaDE()`
+  comparison. Introduces the original mouse-colon analysis and why it motivated
+  the small-patch simulation, then presents calibration and numerical checks
+  and concise findings. Read `runs/DE_comparison/report.html`.
+  The checked-in `results.rds` contains compact aggregates and uncertainty
+  estimates and the original real-data summary. The only separate figures are
+  the mouse-colon comparison, power, empirical FDR and global-null FDR PNGs.
+  Render without rerunning simulations (requires knitr, markdown, ggplot2,
+  Matrix, limma and its robust-estimation dependencies; no Pandoc):
+
+  ```sh
+  Rscript -e "knitr::knit2html('dev/DE_comparison.Rmd', output='dev/runs/DE_comparison/report.html')"
+  ```
+
+  Prefix the command with `SPACEMOSAIC_DE_RERUN=1` to recompute the study.
+  `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` optionally select the
+  replicate count and result directory. Defaults: 200 patches in each of
+  86 settings, 1,000 genes, 6–64 cells, and 2 or 5 model coefficients.
+- benchmark_patch_parallelization.R: synthetic benchmark comparing serial,
+  two-worker, and four-worker execution. It measures both `hasty` and `limma`
+  `patchDE()` backends with many small patches and fewer larger patches, plus
+  `getMoranGlobal()` with many patches. Raw timings are written to
+  `dev/runs/parallel_patch_benchmark.csv` and a summary figure to
+  `dev/runs/parallel_patch_benchmark.pdf`; workload sizes, repetitions, workers,
+  and permutation count are configurable through the environment variables at
+  the top of the script.
 - runs/: optional outputs from local runs (CSV summaries, plots, notes).
 
 ## Usage Notes

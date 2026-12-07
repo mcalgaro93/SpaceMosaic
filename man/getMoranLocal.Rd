@@ -14,7 +14,8 @@ getMoranLocal(
   p_adjust_method = "BH",
   adjustment_scope = c("global", "patch", "gene"),
   verbose = TRUE,
-  df = NULL
+  df = NULL,
+  BPPARAM = BiocParallel::SerialParam()
 )
 }
 \arguments{
@@ -56,6 +57,11 @@ the model matrix is constructed with \code{~ .}, including an intercept.
 Use the same predictor values, factor levels and contrasts as in the fit.
 An empty data frame with one row per observation specifies an intercept-only
 model. Rank-deficient designs use their effective rank.}
+
+\item{BPPARAM}{A \link[BiocParallel:BiocParallelParam]{BiocParallel::BiocParallelParam} object controlling
+patch-level parallelization. Default serial execution. Set \code{RNGseed} in
+this object for reproducible permutations; \code{set.seed()} alone does not
+control the BiocParallel random streams.}
 }
 \value{
 A data frame with one row per input cell and gene, ordered by gene
