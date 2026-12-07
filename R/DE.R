@@ -246,9 +246,21 @@ patchDE <- function(y, df, patch, method = c("hasty", "limma"),
                     resid_mse = FALSE, return_residuals = FALSE,
                     verbose = TRUE,
                     BPPARAM = BiocParallel::SerialParam()) {
-  method <- match.arg(method)
-  if (length(patch) != nrow(y) || nrow(df) != nrow(y)) {
-    stop("nrow(y), nrow(df), and length(patch) must be equal.")
+  .patchDE(
+    y = y, df = df, patch = patch, method = match.arg(method),
+    pearson = pearson, tot = tot, resid_mse = resid_mse,
+    return_residuals = return_residuals, verbose = verbose, BPPARAM = BPPARAM,
+    cells_in_rows = TRUE
+  )
+}
+
+# Shared engine: preserve the input layout, extracting cells x genes only
+# for each individual patch. Residuals are assembled in the input layout.
+.patchDE <- function(y, df, patch, method, pearson, tot, resid_mse,
+                     return_residuals, verbose, BPPARAM, cells_in_rows) {
+  n_cells <- if (cells_in_rows) nrow(y) else ncol(y)
+  if (length(patch) != n_cells || nrow(df) != n_cells) {
+    stop("The cell dimension of y, nrow(df), and length(patch) must be equal.")
   }
   if (!is.logical(return_residuals) || length(return_residuals) != 1L ||
       is.na(return_residuals)) {
@@ -282,7 +294,11 @@ patchDE <- function(y, df, patch, method = c("hasty", "limma"),
 
   de_function <- switch(method, hasty = hastyDE, limma = limmaDE)
   analyze_patch <- function(cell_index) {
-    ysub <- y[cell_index, , drop = FALSE]
+    ysub <- if (cells_in_rows) {
+      y[cell_index, , drop = FALSE]
+    } else {
+      t(y[, cell_index, drop = FALSE])
+    }
     if (pearson) {
       ysub <- pearsonResiduals(ysub, tot = tot[cell_index])
     }
@@ -316,8 +332,13 @@ patchDE <- function(y, df, patch, method = c("hasty", "limma"),
 
   if (return_residuals) {
     for (patch_name in names(results)) {
-      residual_matrix[cell_indices[[patch_name]], ] <-
-        results[[patch_name]]$residuals
+      if (cells_in_rows) {
+        residual_matrix[cell_indices[[patch_name]], ] <-
+          results[[patch_name]]$residuals
+      } else {
+        residual_matrix[, cell_indices[[patch_name]]] <-
+          t(results[[patch_name]]$residuals)
+      }
       # The residual matrix is returned separately and is not needed while the
       # DE summaries are reformatted below.
       results[[patch_name]]$residuals <- NULL

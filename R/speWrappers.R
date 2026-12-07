@@ -344,14 +344,15 @@ getPatches.spe <- function(spe, X, npatches,
 #' @param resid_mse Logical; passed to \code{patchDE()} to request per-gene
 #'   residual mean squared errors, which are carried through in the \code{de}
 #'   element. Default FALSE.
-#' @param return_residuals Logical; if TRUE, the cells-by-genes residual matrix
-#'   produced by \code{patchDE()} is transposed to genes-by-cells and stored
+#' @param return_residuals Logical; if TRUE, per-patch residuals are assembled
+#'   directly into a genes-by-cells matrix and stored
 #'   as assay \code{residual_assay} in the returned \code{spe}. Default FALSE.
 #' @param residual_assay Character string naming the assay under which
 #'   residuals are stored in \code{spe} when \code{return_residuals = TRUE}.
 #'   Matches the default \code{assay_name} expected by
 #'   \code{\link{moranTest.spe}}. Default \code{"residuals"}.
 #' @param verbose Logical; show a progress bar over patches. Default TRUE.
+#' @inheritParams patchDE
 #'
 #' @return A named list:
 #'   \describe{
@@ -367,9 +368,10 @@ getPatches.spe <- function(spe, X, npatches,
 #'   }
 #'
 #' @details
-#' The expression matrix is extracted from \code{assay(spe, assay)} and
-#' transposed from genes-by-cells to cells-by-genes before being passed to
-#' \code{patchDE()}. Predictor variables are taken from \code{colData(spe)},
+#' The expression matrix from \code{assay(spe, assay)} stays genes-by-cells.
+#' A shared engine with \code{patchDE()} subsets one patch at a time and
+#' transposes only that slice for the DE backend. \code{BPPARAM} controls
+#' patch-level parallelization. Predictor variables are taken from \code{colData(spe)},
 #' and patch assignments from \code{colData(spe)[[patch_column]]}.
 #'
 #' Differential expression is run on every non-missing patch in \code{spe},
@@ -415,7 +417,8 @@ patchDE.spe <- function(
     resid_mse = FALSE,
     return_residuals = FALSE,
     residual_assay = "residuals",
-    verbose = TRUE
+    verbose = TRUE,
+    BPPARAM = BiocParallel::SerialParam()
 ) {
 
     method <- match.arg(method)
@@ -464,8 +467,8 @@ patchDE.spe <- function(
         stop("`tot` must be supplied when `pearson = TRUE`.")
     }
 
-    # Expression matrix: genes x cells -> cells x genes
-    y <- t(SummarizedExperiment::assay(spe, assay))
+    # Keep genes x cells; the shared engine transposes individual patches.
+    y <- SummarizedExperiment::assay(spe, assay)
 
     df <- SummarizedExperiment::colData(
         spe
@@ -484,8 +487,8 @@ patchDE.spe <- function(
         tot <- SummarizedExperiment::colData(spe)[[tot]]
     }
 
-    # Run patchDE
-    de_res <- patchDE(
+    # Run the same engine as patchDE, preserving the assay layout.
+    de_res <- .patchDE(
         y,
         df,
         SummarizedExperiment::colData(spe)[[patch_column]],
@@ -494,12 +497,14 @@ patchDE.spe <- function(
         tot = tot,
         resid_mse = resid_mse,
         return_residuals = return_residuals,
-        verbose = verbose
+        verbose = verbose,
+        BPPARAM = BPPARAM,
+        cells_in_rows = FALSE
     )
 
     # patchDE() wraps its output when residuals are requested
     if (return_residuals) {
-        SummarizedExperiment::assay(spe, residual_assay) <- t(de_res$residuals)
+        SummarizedExperiment::assay(spe, residual_assay) <- de_res$residuals
         out <- list(de = de_res$de)
     } else {
         out <- list(de = de_res)
