@@ -36,7 +36,12 @@ Imports:
     Matrix,
     spatstat.geom,
     stats,
-    utils
+    utils,
+    methods,
+    S4Vectors,
+    SingleCellExperiment,
+    SpatialExperiment,
+    SummarizedExperiment
 Suggests:
     BiocStyle,
     circlize,
@@ -46,16 +51,16 @@ Suggests:
     HDF5Array,
     knitr,
     MerfishData,
+    mclust,
     patchwork,
     rmarkdown,
-    S4Vectors,
     shiny,
-    SpatialExperiment,
-    SummarizedExperiment,
     testthat (>= 3.0.0),
     tidyr,
     uwot,
-    viridis
+    viridis,
+    dplyr,
+    tibble
 VignetteBuilder: knitr
 Config/roxygen2/version: 8.0.0
 Config/testthat/edition: 3
