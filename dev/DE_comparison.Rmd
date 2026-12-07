@@ -1,0 +1,580 @@
+---
+title: "hastyDE vs limmaDE: real data and simulations"
+output: markdown::html_format
+---
+
+```{r setup, include=FALSE}
+# One source for simulation, diagnostics, figures and the final report.
+# Default: render the checked-in compact results. Set SPACEMOSAIC_DE_RERUN=1
+# to recompute the study. Per-patch records stay in memory until aggregation.
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(Matrix))
+report_file <- normalizePath(knitr::current_input(dir = TRUE), mustWork = TRUE)
+project_root <- normalizePath(file.path(dirname(report_file), ".."), mustWork = TRUE)
+out_dir <- Sys.getenv("SPACEMOSAIC_DE_OUT", file.path(project_root, "dev/runs/DE_comparison"))
+if (!grepl("^/", out_dir)) out_dir <- file.path(project_root, out_dir)
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+result_path <- file.path(out_dir, "results.rds")
+# Keep the original real-data example as a historical snapshot, separate from
+# the simulations. It also accompanies fresh simulations in another directory.
+canonical_results <- file.path(project_root, "dev/runs/DE_comparison/results.rds")
+snapshot_path <- if(file.exists(canonical_results)) canonical_results else result_path
+mouse_colon <- if(file.exists(snapshot_path)) readRDS(snapshot_path)$mouse_colon else NULL
+if (is.null(mouse_colon)) stop("Restore the checked-in results.rds containing the original mouse-colon example.")
+n_reps <- as.integer(Sys.getenv("SPACEMOSAIC_DE_REPS", "200"))
+stopifnot(is.finite(n_reps), n_reps >= 2L)
+n_genes <- 1000L
+base_seed <- 20261202L
+sizes <- c(6L, 8L, 12L, 16L, 24L, 32L, 64L)
+backend_paths <- file.path(project_root, c("R/DE.R", "R/limmaDE.R"))
+backend_hashes <- setNames(unname(tools::md5sum(backend_paths)), c("R/DE.R", "R/limmaDE.R"))
+source(backend_paths[1]); source(backend_paths[2])
+knitr::opts_knit$set(root.dir = project_root)
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+# This report uses no web assets or browser-side math/highlighting libraries.
+options(markdown.HTML.options = c("-js_highlight", "-js_math", "+embed_resources"),
+        litedown.html.options = list(js_highlight=FALSE, js_math=FALSE,
+                                    embed_resources="local"))
+theme_set(theme_bw(base_size = 12))
+
+make_grid <- function() {
+  core <- expand.grid(scenario = c("Gaussian", "Pearson"), variant = "baseline",
+    n = sizes, coefficients = c(2L, 5L), de_fraction = c(0, 0.1), stringsAsFactors = FALSE)
+  sensitivity <- expand.grid(
+    variant = c("constant_variance", "mean_variance_trend", "hypervariable", "equal_depth", "sparse_counts"),
+    n = c(6L, 12L, 24L), coefficients = 2L, de_fraction = c(0, 0.1), stringsAsFactors = FALSE)
+  sensitivity$scenario <- ifelse(sensitivity$variant %in% c("equal_depth", "sparse_counts"), "Pearson", "Gaussian")
+  grid <- rbind(core, sensitivity[, names(core)])
+  grid$config <- seq_len(nrow(grid))
+  grid
+}
+
+simulate_patch <- function(cfg) {
+  n <- cfg$n; k <- cfg$coefficients
+  df <- as.data.frame(matrix(rnorm(n * (k - 1L)), n, k - 1L))
+  names(df) <- c("exposure", if (k > 2L) paste0("covariate", seq_len(k - 2L)))
+  df[] <- lapply(df, function(x) as.numeric(scale(x)))
+  X <- model.matrix(~ ., df)
+  de <- seq_len(n_genes) <= round(n_genes * cfg$de_fraction)
+  sign <- sample(c(-1, 1), n_genes, replace = TRUE)
+  if (cfg$scenario == "Gaussian") {
+    baseline <- rnorm(n_genes, 5, 1)
+    sigma <- exp(rnorm(n_genes, 0, 0.5))
+    if (cfg$variant == "constant_variance") sigma[] <- 1
+    if (cfg$variant == "mean_variance_trend") {
+      sigma <- sigma * exp(-0.4 * (baseline - 5))
+    }
+    if (cfg$variant == "hypervariable") {
+      hyper <- sample.int(n_genes, n_genes * 0.05)
+      sigma[hyper] <- sigma[hyper] * 5
+    }
+    beta <- sign * 0.8 * sigma * de
+    y <- outer(rep(1, n), baseline) + outer(df$exposure, beta)
+    if (k > 2L) {
+      nuisance <- matrix(rnorm((k - 2L) * n_genes, sd = 0.3), k - 2L)
+      y <- y + X[, -(1:2), drop = FALSE] %*% sweep(nuisance, 2, sigma, `*`)
+    }
+    y <- y + sweep(matrix(rnorm(n * n_genes), n), 2, sigma, `*`)
+  } else {
+    # Exogenous sequencing exposures, independent of every design column.
+    # These are supplied totals, not row sums of the simulated gene panel.
+    depth <- exp(rnorm(n, 0, 0.5))
+    if (cfg$variant == "equal_depth") depth[] <- 1
+    abundance <- exp(rnorm(n_genes,
+      log(if (cfg$variant == "sparse_counts") 0.25 else 5), 1))
+    beta <- sign * 0.5 * de # natural-log fold change per exposure SD
+    eta <- outer(rep(1, n), log(abundance)) + outer(df$exposure, beta)
+    if (k > 2L) {
+      eta <- eta + X[, -(1:2), drop = FALSE] %*%
+        matrix(rnorm((k - 2L) * n_genes, sd = 0.15), k - 2L)
+    }
+    mu <- sweep(exp(eta), 1, depth, `*`)
+    counts <- matrix(rnbinom(n * n_genes, mu = as.vector(mu), size = 10), n)
+    y <- pearsonResiduals(counts, depth)
+  }
+  colnames(y) <- paste0("gene", seq_len(n_genes))
+  list(y = y, df = df, X = X, de = de)
+}
+
+capture_fit <- function(fun) {
+  warnings <- character()
+  ans <- tryCatch(withCallingHandlers(fun(), warning = function(w) {
+    warnings <<- c(warnings, conditionMessage(w)); invokeRestart("muffleWarning")
+  }), error = function(e) e)
+  list(value = if (inherits(ans, "error")) NULL else ans,
+       error = if (inherits(ans, "error")) conditionMessage(ans) else "",
+       warnings = paste(unique(warnings), collapse = " | "))
+}
+
+metrics <- function(p, de) {
+  valid <- is.finite(p) & p >= 0 & p <= 1
+  # Failed/undefined tests are counted as non-discoveries, never removed from
+  # the multiple-testing family. Their fraction is reported separately.
+  tested <- p; tested[!valid] <- 1
+  rejected <- p.adjust(tested, "BH") < 0.05
+  c(fpr = mean(tested[!de] < 0.05),
+    raw_power = if (any(de)) mean(tested[de] < 0.05) else NA_real_,
+    power = if (any(de)) mean(rejected[de]) else NA_real_,
+    fdp = sum(rejected & !de) / max(1, sum(rejected)),
+    discoveries = sum(rejected), any_discovery = as.numeric(any(rejected)),
+    invalid = mean(!valid))
+}
+
+fit_patch <- function(dat, cfg, validate = FALSE) {
+  y <- dat$y; df <- dat$df; X <- dat$X
+  fits <- list(hasty = capture_fit(function() hastyDE(y, df)))
+  base <- capture_fit(function() limma::lmFit(t(y), X))
+  if (is.null(base$value)) stop("Reference lmFit failed: ", base$error)
+  fit <- base$value
+  ordinary_se <- fit$stdev.unscaled * fit$sigma
+  ordinary_p <- 2 * pt(abs(fit$coefficients / ordinary_se),
+                       df = fit$df.residual, lower.tail = FALSE)
+  fits$ols_reference <- list(value = list(p = ordinary_p), error = "",
+                            warnings = base$warnings)
+  settings <- data.frame(method = c("limma_plain", "limma_robust",
+                                    "limma_trend", "limma_robust_trend"),
+                         robust = c(FALSE, TRUE, FALSE, TRUE),
+                         trend = c(FALSE, FALSE, TRUE, TRUE))
+  if (cfg$scenario == "Pearson") settings <- settings[!settings$trend, ]
+  for (j in seq_len(nrow(settings))) {
+    s <- settings[j, ]
+    eb <- capture_fit(function() limma::eBayes(fit, robust = s$robust, trend = s$trend))
+    if (!is.null(eb$value)) eb$value <- list(p = eb$value$p.value)
+    fits[[s$method]] <- eb
+    if (validate) {
+      # The shared-fit optimization must reproduce the real package wrapper.
+      actual <- capture_fit(function() limmaDE(y, df, robust = s$robust,
+                                               trend = s$trend))
+      if (is.null(actual$value) != is.null(eb$value)) stop("Wrapper failure mismatch")
+      if (!is.null(actual$value)) {
+        stopifnot(isTRUE(all.equal(unname(actual$value$p[, "exposure"]),
+                                  unname(eb$value$p[, "exposure"]), tolerance = 1e-12)))
+      }
+    }
+  }
+  agreement <- c(effect_error = NA_real_, variance_error = NA_real_, p_error = NA_real_)
+  if (!is.null(fits$hasty$value)) {
+    h <- fits$hasty$value
+    agreement <- c(
+      effect_error = max(abs(h$effect[, "exposure"] - fit$coefficients[, "exposure"])),
+      variance_error = max(abs(h$sigma2 - fit$sigma^2)),
+      p_error = max(abs(h$p[, "exposure"] - ordinary_p[, "exposure"]), na.rm = TRUE))
+  }
+  do.call(rbind, lapply(names(fits), function(method) {
+    f <- fits[[method]]
+    p <- if (is.null(f$value)) rep(NA_real_, n_genes) else f$value$p[, "exposure"]
+    cbind(data.frame(method = method, error = f$error, warnings = f$warnings),
+          as.data.frame(as.list(c(metrics(p, dat$de), agreement))))
+  }))
+}
+
+
+# Preserve paired uncertainty without keeping the full replicate table in Git.
+pack_results <- function(results, grid, numerical, timings, n_reps, n_genes,
+                         base_seed, backend_hashes, timing_batches = 7L, timing_calls = 5L) {
+  metric_names <- c("fpr", "raw_power", "power", "fdp", "discoveries",
+                    "any_discovery", "invalid")
+  group_names <- c("scenario", "variant", "n", "coefficients", "df_resid",
+                   "de_fraction", "method")
+  group <- interaction(results[, group_names], drop = TRUE)
+  summary <- do.call(rbind, lapply(split(results, group), function(z) {
+    row <- z[1, group_names, drop = FALSE]
+    for (m in metric_names) {
+      v <- z[[m]]; v <- v[is.finite(v)]
+      row[[m]] <- if (length(v)) mean(v) else NA_real_
+      row[[paste0(m, "_mcse")]] <- if (length(v) > 1L) sd(v) / sqrt(length(v)) else NA_real_
+    }
+    row$failed_fit_rate <- mean(nzchar(z$error))
+    row$warning_rate <- mean(nzchar(z$warnings))
+    row$replicates <- nrow(z)
+    # Exact binomial CI for Pr(any discovery); under the global null this is FDR.
+    ci <- binom.test(sum(z$any_discovery), nrow(z))$conf.int
+    row$any_discovery_low <- ci[1]; row$any_discovery_high <- ci[2]
+    row
+  }))
+  rownames(summary) <- NULL
+
+  paired <- do.call(rbind, lapply(split(results, results$config), function(z) {
+    h <- z[z$method == "hasty", ]
+    do.call(rbind, lapply(setdiff(unique(z$method), "hasty"), function(m) {
+      other <- z[z$method == m, ]; other <- other[match(h$replicate, other$replicate), ]
+      row <- z[1, setdiff(group_names, "method"), drop = FALSE]; row$method <- m
+      for (metric in c("power", "fdp", "fpr")) {
+        d <- other[[metric]] - h[[metric]]; d <- d[is.finite(d)]
+        row[[paste0(metric, "_delta")]] <- if(length(d)) mean(d) else NA_real_
+        row[[paste0(metric, "_delta_mcse")]] <- if(length(d)>1) sd(d)/sqrt(length(d)) else NA_real_
+      }
+      row
+    }))
+  }))
+
+  contrasts <- do.call(rbind, lapply(split(results, results$config), function(z) {
+    pairs <- list(c("limma_plain", "limma_robust"), c("limma_robust", "limma_robust_trend"))
+    do.call(rbind, lapply(pairs, function(pair) {
+      if (!all(pair %in% z$method)) return(NULL)
+      a <- z[z$method == pair[1], ]; b <- z[z$method == pair[2], ]
+      b <- b[match(a$replicate, b$replicate), ]
+      row <- z[1, setdiff(group_names, "method"), drop = FALSE]
+      row$reference <- pair[1]; row$method <- pair[2]
+      for (m in c("power", "fdp")) {
+        d <- b[[m]] - a[[m]]; d <- d[is.finite(d)]
+        row[[paste0(m, "_delta")]] <- if(length(d)) mean(d) else NA_real_
+        row[[paste0(m, "_delta_mcse")]] <- if(length(d)>1) sd(d)/sqrt(length(d)) else NA_real_
+      }
+      row
+    }))
+  }))
+  list(schema_version = 1L, summary = summary, paired = paired, contrasts = contrasts,
+    numerical = numerical, timings = timings, grid = grid,
+    metadata = list(n_reps = n_reps, n_genes = n_genes, seed = base_seed,
+      backend_hashes = backend_hashes, run_date = as.character(Sys.Date()),
+      max_p_error = max(results$p_error, na.rm = TRUE),
+      failed_fit_count = sum(nzchar(results$error)), timing_batches = timing_batches,
+      timing_calls = timing_calls, session_info = capture.output(sessionInfo())))
+}
+
+numerical_checks <- function() {
+  set.seed(base_seed)
+  df <- data.frame(exposure = rnorm(100), nuisance = rnorm(100))
+  y <- matrix(rnorm(300), 100, 3, dimnames = list(NULL, paste0("g", 1:3)))
+  cases <- list(
+    regular = list(y = y, df = df),
+    high_offset = list(y = y + 1e8, df = df),
+    near_collinear = list(y = y, df = transform(df, duplicate = exposure + rnorm(100, sd = 1e-8))),
+    duplicated_predictor = list(y = y, df = transform(df, duplicate = exposure)),
+    single_gene = list(y = y[, 1, drop = FALSE], df = df),
+    saturated = list(y = y[1:3, ], df = df[1:3, ]),
+    one_cell = list(y = y[1, , drop = FALSE], df = df[1, , drop = FALSE]),
+    constant_predictor = list(y = y, df = data.frame(exposure = rep(1, 100)))
+  )
+  numerical <- do.call(rbind, lapply(names(cases), function(case) {
+    d <- cases[[case]]
+    reference <- lm.fit(model.matrix(~ ., d$df), d$y)
+    do.call(rbind, lapply(c("hasty", "limma"), function(method) {
+      res <- capture_fit(function() {
+        if (method == "hasty") hastyDE(d$y, d$df, return_residuals = TRUE)
+        else limmaDE(d$y, d$df, return_residuals = TRUE, trend = FALSE)
+      })
+      f <- res$value
+      data.frame(case = case, method = method, error = res$error, warnings = res$warnings,
+        invalid_p = if (is.null(f)) 1 else mean(!is.finite(f$p)),
+        negative_variances = if (is.null(f)) NA_integer_ else sum(f$sigma2 < 0, na.rm = TRUE),
+        reported_df = if (is.null(f)) NA_real_ else min(f$df_resid),
+        reference_df = reference$df.residual,
+        residual_error = if (is.null(f) || all(!is.finite(f$residuals))) NA_real_
+          else max(abs(f$residuals - reference$residuals), na.rm = TRUE))
+    }))
+  }))
+  numerical
+}
+
+benchmark <- function(n_batches = 7L, n_calls = 5L) {
+  timing_grid <- expand.grid(n = c(6L, 16L, 64L), coefficients = c(2L, 5L),
+                            genes = c(1000L, 10000L), input = c("dense", "sparse"),
+                            stringsAsFactors = FALSE)
+  timings <- list(); it <- 0L
+  set.seed(base_seed + 999L)
+  for (i in seq_len(nrow(timing_grid))) {
+    cfg <- timing_grid[i, ]
+    df <- as.data.frame(matrix(rnorm(cfg$n * (cfg$coefficients - 1)), cfg$n))
+    names(df)[1] <- "exposure"
+    y <- if (cfg$input == "dense") matrix(rnorm(cfg$n * cfg$genes), cfg$n)
+      else Matrix::rsparsematrix(cfg$n, cfg$genes, density = 0.05)
+    colnames(y) <- paste0("g", seq_len(cfg$genes))
+    for (method in c("hasty", "limma")) {
+      fun <- if (method == "hasty") function() hastyDE(y, df)
+        else function() limmaDE(y, df, trend = FALSE, robust = TRUE)
+      warmup <- capture_fit(fun)
+      if (is.null(warmup$value)) {
+        # A quick failure must never be reported as a fast successful fit.
+        it <- it + 1L
+        timings[[it]] <- cbind(cfg, method = method, batch = 0L,
+          elapsed_seconds = NA_real_, fit_error = warmup$error,
+          fit_warnings = warmup$warnings)
+        next
+      }
+      checked_call <- function() {
+        res <- capture_fit(fun)
+        if (is.null(res$value)) stop("Timed fit failed: ", res$error)
+        invisible(res)
+      }
+      for (r in seq_len(n_batches)) {
+        gc(FALSE)
+        elapsed <- system.time(for (b in seq_len(n_calls)) checked_call())[["elapsed"]] / n_calls
+        it <- it + 1L
+        timings[[it]] <- cbind(cfg, method = method, batch = r, elapsed_seconds = elapsed,
+                               fit_error = warmup$error, fit_warnings = warmup$warnings)
+      }
+    }
+  }
+  timings <- do.call(rbind, timings)
+  timings
+}
+
+run_study <- function() {
+  grid <- make_grid()
+  patches <- vector("list", nrow(grid))
+  for (i in seq_len(nrow(grid))) {
+    cfg <- grid[i, ]; rownames(cfg) <- NULL
+    rows <- vector("list", n_reps)
+    for (r in seq_len(n_reps)) {
+      set.seed(base_seed + i * 10000L + r)
+      res <- fit_patch(simulate_patch(cfg), cfg, validate = r == 1L)
+      rows[[r]] <- cbind(cfg[rep(1L,nrow(res)), ,drop=FALSE], replicate=r,
+                        df_resid=cfg$n-cfg$coefficients, res, row.names=NULL)
+    }
+    patches[[i]] <- do.call(rbind, rows)
+    message("Configuration ", i, "/", nrow(grid))
+  }
+  # Small runs are smoke checks, including one timing batch rather than seven.
+  batches <- if(n_reps < 20L) 1L else 7L
+  calls <- if(n_reps < 20L) 1L else 5L
+  pack_results(do.call(rbind, patches), grid, numerical_checks(), benchmark(batches,calls),
+               n_reps, n_genes, base_seed, backend_hashes, batches, calls)
+}
+
+rerun <- Sys.getenv("SPACEMOSAIC_DE_RERUN", "0") == "1"
+if (rerun || !file.exists(result_path)) {
+  study <- run_study()
+  study$mouse_colon <- mouse_colon
+  saveRDS(study,result_path,compress="xz")
+} else {
+  study <- readRDS(result_path)
+  if (!identical(study$schema_version, 1L)) stop("Unsupported results schema. Recompute the study.")
+  if (!identical(study$metadata$backend_hashes, backend_hashes) ||
+      study$metadata$n_reps != n_reps || study$metadata$n_genes != n_genes ||
+      study$metadata$seed != base_seed || !identical(study$grid, make_grid())) {
+    stop("Stored results do not match the model sources or requested settings. Set SPACEMOSAIC_DE_RERUN=1.")
+  }
+}
+s <- study$summary
+select_rows <- function(scenario, n, k, de, method) s[s$variant=="baseline" &
+  s$scenario==scenario & s$n==n & s$coefficients==k & s$de_fraction==de & s$method==method, ]
+pct <- function(x) sprintf("%.1f%%", 100*x)
+interval <- function(x,se) sprintf("%+.1f pp [%.1f, %.1f]",100*x,100*(x-1.96*se),100*(x+1.96*se))
+# Keep the same method order, colour and line type in every simulation plot.
+plot_methods <- c("hasty","limma_plain","limma_robust","limma_trend","limma_robust_trend")
+curve_labels <- c("hastyDE","limma: EB","limma: EB + robust",
+                  "limma: EB + trend","limma: EB + robust + trend")
+curve_colours <- setNames(c("#2864A5",rep("#D65F25",4)),plot_methods)
+curve_types <- setNames(c("solid","solid","dashed","dotted","dotdash"),plot_methods)
+plot_data <- s[s$variant=="baseline" & s$method %in% plot_methods, ]
+plot_data$method <- factor(plot_data$method,levels=plot_methods)
+plot_data$model <- paste0(plot_data$coefficients," coefficients (including intercept)")
+power_data <- plot_data[plot_data$de_fraction==0.1, ]
+null_data <- plot_data[plot_data$de_fraction==0, ]
+
+comparison_plot <- function(data,metric,title,y_label,caption,nominal=FALSE) {
+  p <- ggplot(data,aes(n,.data[[metric]],colour=method,linetype=method,group=method))
+  if(nominal) p <- p + geom_hline(yintercept=0.05,linetype="dashed",colour="grey45")
+  p + geom_line(linewidth=0.85) + geom_point(size=1.7) + facet_grid(scenario~model) +
+    scale_x_log10(breaks=sizes) +
+    scale_colour_manual(values=curve_colours,breaks=plot_methods,labels=curve_labels,drop=FALSE) +
+    scale_linetype_manual(values=curve_types,breaks=plot_methods,labels=curve_labels,drop=FALSE) +
+    labs(title=title,x="Cells per patch",y=y_label,colour=NULL,linetype=NULL,caption=caption) +
+    guides(colour=guide_legend(nrow=2,byrow=TRUE,
+             override.aes=list(linetype=unname(curve_types))),linetype="none") +
+    theme(legend.position="bottom",legend.key.width=grid::unit(1.6,"cm"),
+          legend.text=element_text(size=10),plot.margin=margin(16,16,16,16),
+          plot.title=element_text(size=16,lineheight=1.2,margin=margin(b=12)),
+          strip.background=element_rect(fill="grey85",colour="grey35"),
+          strip.text.x.top=element_text(size=10,colour="black"),
+          strip.text.y.right=element_text(size=10,colour="black",angle=-90))
+}
+power_plot <- comparison_plot(power_data,"power","Detection power at nominal BH FDR 5%","Power",
+  "10% DE genes. Curves show point estimates; overlapping curves indicate agreement.")
+fdr_plot <- comparison_plot(power_data,"fdp","Empirical FDR in the power simulations (10% DE genes)",
+  "Mean false-discovery proportion","Dashed grey line: nominal BH FDR 5%.",nominal=TRUE)
+null_plot <- comparison_plot(null_data,"fdp","Global-null FDR: probability of any BH discovery", "Probability",
+  "All tested effects are null. Dashed grey line: nominal BH FDR 5%.",nominal=TRUE)
+for (name in c("power","empirical_fdr","global_null_fdr")) {
+  plot <- switch(name,power=power_plot,empirical_fdr=fdr_plot,global_null_fdr=null_plot)
+  ggsave(file.path(out_dir,paste0(name,".png")),plot,width=11,height=6.5,dpi=180)
+}
+
+example <- do.call(rbind,lapply(c("Gaussian","Pearson"),function(scenario) {
+  method <- if(scenario=="Gaussian") "limma_robust_trend" else "limma_robust"
+  h <- select_rows(scenario,12,2,0.1,"hasty"); l <- select_rows(scenario,12,2,0.1,method)
+  d <- study$paired[study$paired$variant=="baseline" & study$paired$scenario==scenario &
+    study$paired$n==12 & study$paired$coefficients==2 & study$paired$de_fraction==0.1 & study$paired$method==method, ]
+  data.frame(Scenario=scenario,`Power: hasty / limma`=paste(pct(h$power),pct(l$power),sep=" / "),
+    `Paired gain [95% MC interval]`=interval(d$power_delta,d$power_delta_mcse),
+    `FDR: hasty / limma`=paste(pct(h$fdp),pct(l$fdp),sep=" / "),check.names=FALSE)
+}))
+tiny <- select_rows("Pearson",6,5,0.1,"limma_robust")
+tiny_null <- select_rows("Pearson",6,5,0,"limma_robust")
+option_cases <- data.frame(scenario=c("Gaussian","Gaussian","Pearson"),
+  variant=c("hypervariable","mean_variance_trend","baseline"),
+  n=c(12,12,6),coefficients=2,de_fraction=c(0.1,0.1,0))
+option_methods <- list(c("limma_plain","limma_robust"),
+                       c("limma_robust","limma_robust_trend"),
+                       c("limma_plain","limma_robust"))
+method_labels <- c(limma_plain="EB",limma_robust="EB + robust",
+                   limma_robust_trend="EB + robust + trend")
+option_table <- do.call(rbind,lapply(seq_len(nrow(option_cases)),function(i) {
+  cfg <- option_cases[i, ]
+  z <- s[s$scenario==cfg$scenario & s$variant==cfg$variant & s$n==cfg$n &
+         s$coefficients==cfg$coefficients & s$de_fraction==cfg$de_fraction &
+         s$method %in% option_methods[[i]], ]
+  z <- z[match(option_methods[[i]],z$method), ]
+  label <- c("Gaussian: hypervariable genes","Gaussian: mean–variance trend","Pearson: baseline")[i]
+  data.frame(Scenario=label,`Cells / coefficients`=paste(cfg$n,cfg$coefficients,sep=" / "),
+    `DE genes`=sprintf("%.0f%%",100*cfg$de_fraction),Moderation=unname(method_labels[z$method]),
+    Power=ifelse(is.finite(z$power),pct(z$power),"n/a"),FDR=pct(z$fdp),check.names=FALSE)
+}))
+image <- function(name) {
+  folder <- if(name=="mouse_colon_comparison") dirname(canonical_results) else out_dir
+  knitr::include_graphics(file.path(folder,paste0(name,".png")),auto_pdf=FALSE,rel_path=FALSE)
+}
+```
+
+<style>
+body { max-width:1100px; margin:32px auto; padding:0 24px; color:#243746; font-family:Arial,sans-serif; line-height:1.55; }
+h1,h2 { color:#16324d; } h2 { margin-top:32px; }
+img { max-width:100%; height:auto; } table { width:100%; border-collapse:collapse; font-size:95%; }
+th,td { padding:9px 12px; border-bottom:1px solid #d8e0e7; text-align:left; }
+th { background:#edf2f6; } blockquote { margin:20px 0; padding:12px 20px; background:#edf2f6; border-left:4px solid #2864a5; }
+summary { cursor:pointer; font-weight:bold; margin-top:20px; } pre { overflow:auto; font-size:85%; }
+</style>
+
+**Question:** Does variance moderation add enough value to retain limma alongside ordinary OLS?
+
+## Starting point: mouse-colon data
+
+Our first comparison used **`r mouse_colon$patches` epithelial patches (`r format(mouse_colon$cells,big.mark=",")` cells, `r mouse_colon$patch_size_min`–`r mouse_colon$patch_size_max` per patch) and `r mouse_colon$genes` genes**. Both methods used the same patches, Pearson residuals, and immune-neighbour density predictor (immune cells among the 100 nearest neighbours).
+
+Effects and residuals agreed within numerical precision (maximum differences `r format(mouse_colon$max_effect_difference,scientific=TRUE,digits=3)` and `r format(mouse_colon$max_residual_difference,scientific=TRUE,digits=3)`). Moderation changed standard errors, p-values, and gene rankings. At **unadjusted p < 0.05**, only `r mouse_colon$discordant_pairs` of `r format(mouse_colon$valid_pairs,big.mark=",")` valid gene–patch pairs (`r sprintf("%.2f%%",100*mouse_colon$discordant_pairs/mouse_colon$valid_pairs)`) crossed the threshold with just one backend: `r mouse_colon$hasty_only` with hastyDE and `r mouse_colon$limma_only` with limmaDE. These are descriptive nominal calls, not FDR-controlled discoveries.
+
+```{r mouse-colon, results='asis', out.width='100%'}
+image("mouse_colon_comparison")
+```
+
+<details>
+<summary>Gene–patch examples: effects, standard errors and p-values</summary>
+
+Original top 10 pairs crossing the **nominal p < 0.05** threshold with only one method, ordered by the smaller p-value. Values retain the original four-decimal precision. These selected examples illustrate changes in uncertainty; they do not establish which method is more accurate.
+
+```{r mouse-colon-examples, results='asis'}
+z <- mouse_colon$discordant_examples[,c("gene","patch","effect","hasty_se","limma_se","hasty_p","limma_p")]
+names(z) <- c("Gene","Patch","Effect","hasty SE","limma SE","hasty p","limma p")
+knitr::kable(z,digits=4,row.names=FALSE)
+```
+
+</details>
+
+**Why stress-test next?** The real-data comparison showed broadly similar results in relatively large patches, but offered no ground truth to assess power or false discoveries. This motivated repeated simulations with known effects, especially in much smaller patches where moderation might matter most.
+
+> **Recommendation:** Retain ordinary and moderated inference options. Limma improves power in some small-patch settings, but the smallest Pearson patches can lose FDR control. A shared stable fitting engine with optional moderation remains a future choice. Neither backend was modified.
+
+## Study design
+
+**`r study$metadata$n_reps` independent patches per setting, `r study$metadata$n_genes` genes per patch, 6–64 cells, and 2 or 5 coefficients including the intercept.** The `r nrow(study$grid)` configurations contain `r format(nrow(study$grid)*study$metadata$n_reps,big.mark=",")` simulated patches, including sensitivity checks. The tested exposure has either no true effects or 10% DE genes.
+
+- **Gaussian expression:** direct linear-model simulations with independent normal errors and heterogeneous gene variances. This approximates continuous expression, rather than actual log-transformed counts.
+- **NB-derived Pearson residuals:** negative-binomial counts followed by the package's Pearson transformation. This is a different generating model, not an isolated preprocessing comparison.
+
+**Methods:** the three simulation plots show unchanged hastyDE and all four combinations of `robust` and `trend` for Gaussian expression. Pearson uses `trend=FALSE`, with `robust=FALSE` or `TRUE`. In the legends, **EB** means both options are off; **+ robust** and **+ trend** enable the respective options. Every configuration checks its first replicate against the public limmaDE wrapper. BH correction is at nominal 5%, within each patch and exposure coefficient.
+
+Blue denotes hastyDE; orange denotes limma, with line types identifying its settings. To avoid clutter, the plots omit uncertainty bands and error bars. Monte Carlo SEs and exact global-null intervals remain in `results.rds`.
+
+## Power improves in some small patches
+
+Power is **TP / (TP + FN)**: the fraction of truly DE genes detected after BH correction. Gains are largest for Pearson at 12–16 cells and largely diminish in the larger baseline patches. Both methods have very low power in the smallest Gaussian patches at the simulated effect size.
+
+```{r power, results='asis', out.width='100%'}
+image("power")
+```
+
+**Example: 12 cells, 2 coefficients, 10% DE genes.** This numerical example uses limma with `robust=TRUE`, and `trend=TRUE` for Gaussian or `FALSE` for Pearson.
+
+```{r example-table, results='asis'}
+knitr::kable(example)
+```
+
+Intervals describe Monte Carlo uncertainty in the paired power difference, in percentage points. Empirical FDR is the mean false-discovery proportion across replicate patches, assigning zero when there are no discoveries.
+
+**FDR in the same simulations (10% DE genes).** The power gain must be assessed alongside the rate of false discoveries below; the global-null check that follows addresses a separate, no-signal setting.
+
+```{r empirical-fdr, results='asis', out.width='100%'}
+image("empirical_fdr")
+```
+
+## Extreme Pearson patches fail calibration
+
+Under the **global null**, every tested exposure effect is zero. FDR then equals the probability of at least one BH discovery. This tests calibration without any true signal.
+
+```{r global-null, results='asis', out.width='100%'}
+image("global_null_fdr")
+```
+
+With **6 cells and 5 coefficients (1 residual df)**, limma with `robust=TRUE, trend=FALSE` has empirical FDR **`r pct(tiny$fdp)`** with 10% DE genes (approximate 95% Monte Carlo interval `r pct(tiny$fdp-1.96*tiny$fdp_mcse)`–`r pct(tiny$fdp+1.96*tiny$fdp_mcse)`). Under the global null it reaches **`r pct(tiny_null$fdp)`** (exact 95% interval `r pct(tiny_null$any_discovery_low)`–`r pct(tiny_null$any_discovery_high)`), versus **`r pct(select_rows("Pearson",6,5,0,"hasty")$fdp)`** for hastyDE. Without `robust`, global-null FDR is also inflated (`r pct(select_rows("Pearson",6,5,0,"limma_plain")$fdp)`). With 6 cells and **2 coefficients**, however, EB alone is near nominal (`r pct(select_rows("Pearson",6,2,0,"limma_plain")$fdp)`), while robust EB reaches `r pct(select_rows("Pearson",6,2,0,"limma_robust")$fdp)`. Inflation therefore depends on residual df and moderation settings; more discoveries do not establish better inference.
+
+A plausible explanation is model mismatch: the transformation uses a Poisson variance scale for NB counts and need not produce Gaussian, homoskedastic regression errors. With very few residual df, moderation may yield miscalibrated extreme p-values. **The simulation does not isolate the cause.**
+
+## What else matters?
+
+- **Options:** `robust` and `trend` add no consistent benefit across these scenarios. The table below contrasts power and FDR, including a case where `robust` worsens calibration. This concerns these settings, not a general failure of limma.
+- **Numerics:** the current hastyDE solver can produce negative residual variances with large offsets, discard results under collinearity, and fail for a single gene with multiple predictors. Limma's wrapper also has edge cases, including undefined residuals with aliased predictors and errors with no residual df. Ordinary OLS fitted through limma provides a diagnostic reference, not a new hastyDE implementation.
+- **Cost:** limma adds fitting and moderation overhead. Tiny sparse timing inputs with mostly zero-variance genes can fail empirical Bayes estimation; failures are not counted as fast fits.
+
+<details>
+<summary>What do robust and trend add?</summary>
+
+Selected paired comparisons; all methods below use empirical Bayes moderation. Coefficients include the intercept. With 0% DE, power is undefined and FDR is the probability of any discovery.
+
+```{r option-table, results='asis'}
+knitr::kable(option_table,row.names=FALSE)
+```
+
+The trend can help when a mean–variance relationship exists; neither option improves results uniformly across the tested conditions. Full aggregates and paired Monte Carlo uncertainty remain in `results.rds`.
+
+</details>
+
+## Limits and next steps
+
+The study assumes **independent cells and fixed patches**. It does not evaluate spatial residual dependence, expression-driven patch selection, biological replication, or FDR across all patches and coefficients. Effects and variance distributions cover selected scenarios, and the two expression families use different effect scales. With `r study$metadata$n_reps` replicates, estimates near 5% retain Monte Carlo uncertainty. **No universal minimum patch size or residual-df threshold was established.**
+
+Next: validate low-df eligibility under realistic spatial dependence and patch selection, and consider a shared numerically stable OLS fit with optional moderation.
+
+<details>
+<summary>Simulation details and supporting checks</summary>
+
+Gaussian gene baselines follow N(5,1), log(SD) follows N(0,0.5²), and true exposure effects are ±0.8 gene SD per exposure SD. NB counts use size=10, median gene abundance 5 (log-SD 1), cell depth factors with log-SD 0.5, and effects ±0.5 natural-log fold change per exposure SD. Predictors are independent normal variables standardized within a patch. Nuisance effects may be nonzero even when all tested exposure effects are null. Cell depth factors are exogenous, not sums of the simulated gene panel.
+
+Sensitivity scenarios cover constant Gaussian variance, a mean–variance trend, 5% hypervariable genes, equal count depths, and sparse counts. All-zero genes remain in the testing family. Undefined p-values count as non-discoveries and their rates remain in the compact results.
+
+```{r supporting-checks, results='asis'}
+cat("**Timing examples: 16 cells, 2 coefficients.**\n\n")
+t <- study$timings
+z <- t[t$n==16 & t$coefficients==2, ]
+z <- aggregate(elapsed_seconds~genes+input+method,z,median,na.action=na.pass)
+z$elapsed_seconds <- round(1000*z$elapsed_seconds,2)
+names(z)[4] <- "Median ms per fit"
+print(knitr::kable(z))
+cat("\n\nTimings use ",study$metadata$timing_batches," batches of ",study$metadata$timing_calls,
+    " calls to the public wrappers, excluding simulation and Pearson preprocessing, with robust=TRUE and trend=FALSE. ",
+    "Sparse inputs have 5% density. No peak-memory benchmark was performed.\n",sep="")
+```
+
+The full configuration grid, aggregate metrics, paired differences, option contrasts, numerical diagnostics, timing records, model-source hashes, and session information are all in **results.rds**. It contains no per-replicate data. The maximum hasty-versus-unmoderated-reference exposure p-value difference in the nondegenerate simulation grid was `r format(study$metadata$max_p_error,scientific=TRUE,digits=3)`.
+
+The introductory mouse-colon section preserves the **original analysis**, rather than a new fit. Its summary and unchanged comparison figure were recovered from the original rendered report, with provenance hashes in `results.rds`. The [original analysis code at commit 1f966a9](https://github.com/mcalgaro93/SpaceMosaic/blob/1f966a9/dev/limmaDE_toy_report.Rmd) documents patch construction (100 requested patches, seed 123), eligibility (at least 30 cells and nonzero predictor variation), and global filtering (gene detection in at least 5% of epithelial cells). Its 49–177-cell patches do not establish calibration for the 6–16-cell simulation regime. PCA-derived neighbourhood context contributes to patch construction, so this descriptive example does not validate inference after patch selection.
+
+</details>
+
+<details>
+<summary>Reproduce this report</summary>
+
+From the repository root, render the checked-in results without rerunning simulations:
+
+```bash
+Rscript -e "knitr::knit2html('dev/DE_comparison.Rmd', output='dev/runs/DE_comparison/report.html')"
+```
+
+To recompute the simulations, prefix the same command with `SPACEMOSAIC_DE_RERUN=1`; the historical mouse-colon example stays unchanged. Optional `SPACEMOSAIC_DE_REPS` and `SPACEMOSAIC_DE_OUT` control replication and the output directory. Runs with fewer than 20 replicates use a single timing batch as a smoke check. The original seed is `r study$metadata$seed` and the stored simulation date is `r study$metadata$run_date`.
+
+Dependencies: R packages **knitr, markdown, ggplot2, Matrix, limma**, and limma's robust-estimation dependencies. Pandoc is not required. Simulations run in memory and save only the final aggregates to `results.rds`. An interrupted simulation must restart from the beginning. Changing the simulation code, backend sources, or simulation settings requires recomputing the results.
+
+[limma reference manual](https://bioc.r-universe.dev/limma/doc/manual.html).
+
+</details>
