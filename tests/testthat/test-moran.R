@@ -59,13 +59,13 @@ test_that("patchDE residuals feed reproducibly into moranTest", {
     verbose = FALSE
   )
 
-  set.seed(99)
   first <- moranTest(
-    fit$residuals, xy, patch = patch, k = 2, n_permutations = 19
+    fit$residuals, xy, patch = patch, k = 2, n_permutations = 19,
+    BPPARAM = BiocParallel::SerialParam(RNGseed = 99)
   )
-  set.seed(99)
   second <- moranTest(
-    fit$residuals, xy, patch = patch, k = 2, n_permutations = 19
+    fit$residuals, xy, patch = patch, k = 2, n_permutations = 19,
+    BPPARAM = BiocParallel::SerialParam(RNGseed = 99)
   )
 
   expect_identical(first, second)

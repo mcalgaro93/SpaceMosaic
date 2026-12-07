@@ -716,6 +716,7 @@ patchMetaAnalysis.spe <- function(
 #' @param adjustment_scope Scope of the multiple-test correction: `"global"`
 #'   across every gene-patch test, `"patch"` separately within each patch, or
 #'   `"gene"` separately within each gene. Default `"global"`.
+#' @inheritParams moranTest
 #' @return A data frame with one row per gene and patch. It contains patch and
 #'   gene identifiers, number of cells, observed and expected Moran's I, raw and
 #'   adjusted empirical p-values, graph and permutation settings, and `status`.
@@ -740,14 +741,18 @@ patchMetaAnalysis.spe <- function(
 #'   predictor_cols = "distance_to_fibroblast",
 #'   return_residuals = TRUE
 #' )
-#' moran_result <- moranTest.spe(de_result$spe[1:10,])
+#' moran_result <- moranTest.spe(
+#'   de_result$spe[1:10,],
+#'   BPPARAM = BiocParallel::SerialParam(RNGseed = 99)
+#' )
 #' @export
 
 moranTest.spe <- function(spe, assay_name = 'residuals' , patch_column = "patch", k = 10L,
                       n_permutations = 999L,
                       alternative = c("greater", "less", "two.sided"),
                       p_adjust_method = "BH",
-                      adjustment_scope = c("global", "patch", "gene")){
+                      adjustment_scope = c("global", "patch", "gene"),
+                      BPPARAM = BiocParallel::SerialParam()){
 
 
 
@@ -776,6 +781,7 @@ moranTest.spe <- function(spe, assay_name = 'residuals' , patch_column = "patch"
                                           n_permutations = n_permutations,
                                           alternative = alternative,
                                           p_adjust_method = p_adjust_method,
-                                          adjustment_scope = adjustment_scope)
+                                          adjustment_scope = adjustment_scope,
+                                          BPPARAM = BPPARAM)
                   return(res)
                       }
