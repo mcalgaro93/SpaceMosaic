@@ -43,12 +43,12 @@ scenarios <- data.frame(
   method = c("permutation", "ols", rep("permutation", length(permutation_counts))),
   permutations = c(0L, 0L, permutation_counts)
 )
-run_moran <- function(i) {
+run_moran <- function(i, seed) {
   getMoranGlobal(fit$residuals, grid$grid_xy, patch = patch, k = 10L,
     inference_method = scenarios$method[i],
     n_permutations = scenarios$permutations[i],
     df = if (scenarios$method[i] == "ols") predictors else NULL,
-    verbose = FALSE)
+    verbose = FALSE, BPPARAM = BiocParallel::SerialParam(RNGseed = seed))
 }
 
 # Each timed call builds graphs, computes statistics/inference, assembles output,
@@ -61,10 +61,10 @@ for (repetition in seq_len(repetitions)) {
   set.seed(1000L + repetition)
   scenario_order <- sample.int(nrow(scenarios))
   for (i in scenario_order) {
-    set.seed(2000L + repetition)
+    seed <- 2000L + repetition
     gc()
     message(sprintf("Run %d/%d: %s", repetition, repetitions, scenarios$label[i]))
-    timing <- system.time(result <- run_moran(i))
+    timing <- system.time(result <- run_moran(i, seed))
     if (is.null(baseline)) baseline <- result
     stopifnot(identical(result$patch, baseline$patch),
               identical(result$gene, baseline$gene),
@@ -72,7 +72,7 @@ for (repetition in seq_len(repetitions)) {
               isTRUE(all.equal(result$observed, baseline$observed, tolerance = 1e-10)))
     raw[[length(raw) + 1L]] <- data.frame(
       scenario = scenarios$label[i], n_permutations = scenarios$permutations[i],
-      repetition = repetition, seed = 2000L + repetition,
+      repetition = repetition, seed = seed,
       elapsed_seconds = unname(timing[["elapsed"]]),
       user_seconds = unname(timing[["user.self"]]),
       system_seconds = unname(timing[["sys.self"]]),
