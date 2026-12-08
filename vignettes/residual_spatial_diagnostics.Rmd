@@ -18,7 +18,7 @@ knitr::opts_chunk$set(
     echo = TRUE, message = FALSE, warning = TRUE,
     fig.width = 9, fig.height = 5
 )
-devtools::load_all()
+library(SpaceMosaic)
 library(HDF5Array)
 library(SpatialExperiment)
 library(ggplot2)
@@ -2094,33 +2094,19 @@ ggplot(moran_res_ok_stats, aes(x = estimates, y = -log10(p_adjusted_est))) +
 To better characterize the significantly associated patch-gene pairs with 
 significant residual spatial autocorrelation, we can examine the relationship 
 between BH-adjusted p-values for both effect size estimates and residual spatial autocorrelation (Delta I). 
-In \@ref(fig:pp-plot), each point represents a patch-gene pair, colored by the 
-sign of the effect size estimate. 
+In \@ref(fig:pp-plot), each point represents a patch-gene pair, colored by
+its significance quadrant: green for Association + / Moran -, red for
+Association + / Moran +, orange for Association - / Moran + and grey for
+Association - / Moran -. Here + and - indicate whether the adjusted p-value
+is below the cutoff, not the sign of the coefficient. `plotMoranPP()` joins
+the DE and global Moran results and applies BH correction to the complete DE coefficient table before
+selecting valid matched pairs. Moran p-values must already be available; the
+default descriptive Moran calculation alone cannot populate this plot.
 
-```{r pp-plot, fig.cap="Scatter plot of BH-adjusted p-values for effect size estimates and residual spatial autocorrelation (Delta I). Each point represents a patch-gene pair, colored by the sign of the effect size estimate. Patch-gene pairs with significant associations and significant residual spatial autocorrelation are in the top right quadrant. Significant associations without residual spatial autocorrelation are in the top left quadrant. Not significant associations with residual spatial autocorrelation are in the bottom right quadrant. Not significant association without residual spatial autocorrelation are in the bottom left quadrant.", fig.width=15, fig.height=6}
+```{r pp-plot, fig.cap="Scatter plot of BH-adjusted p-values for effect size estimates and residual Moran's I. Each point represents a patch-gene pair, colored by its significance quadrant (+ means adjusted p < 0.05, not a positive coefficient). Patch-gene pairs with significant associations and significant residual spatial autocorrelation are in the top right quadrant. Significant associations without residual spatial autocorrelation are in the top left quadrant. Not significant associations with residual spatial autocorrelation are in the bottom right quadrant. Not significant association without residual spatial autocorrelation are in the bottom left quadrant.", fig.width=15, fig.height=6}
 #| fig-width: 15
 #| fig-height: 6
-ggplot(moran_res_ok_stats, aes(x = -log10(p_adjusted), y = -log10(p_adjusted_est))) +
-    geom_point(aes(color = ifelse(estimates > 0, "Positive", "Negative")), size = 3, alpha = 0.5) +
-    ggrepel::geom_text_repel(
-        data = dplyr::filter(moran_res_ok_stats, p_adjusted_est < 0.05) |> 
-            dplyr::arrange(p_adjusted_est),
-        aes(label = paste0(gene, " - ", patch)), size = 3, max.overlaps = 20
-    ) +
-    ggrepel::geom_text_repel(
-        data = dplyr::filter(moran_res_ok_stats, p_adjusted < 0.05) |> 
-            dplyr::arrange(p_adjusted) |>
-            dplyr::slice_head(n = 20),
-        aes(label = paste0(gene, " - ", patch)), size = 3, max.overlaps = 20
-    ) +
-    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
-    annotate(geom = "text", label = "Significant effect size", x = 35, y = -log10(0.05), size = 3, color = "black", vjust = -0.5) +
-    annotate(geom = "text", label = "Significant Delta I", x = -log10(0.05), y = 4, size = 3, color = "black", vjust = 1.5, angle = 90) +
-    geom_vline(xintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
-    scale_color_manual(values = c("Positive" = "red", "Negative" = "blue"), name = "Effect") +
-    labs(x = "-log10(BH-adjusted p-value for Delta I)", y = "-log10(BH-adjusted p-value for effect size)") +
-    theme_minimal() +
-    theme(legend.position = "bottom")
+plotMoranPP(de_res, moran_res, predictor = "X")
 ```
 
 Patch-gene pairs with significant associations and significant residual spatial 
@@ -2603,11 +2589,30 @@ The axes retain the BH-adjusted p-values from the full analyses.
 
 Opacity highlights associations with `X` that remain or become significant.
 Pairs that lose significance are fainter, and pairs that are non-significant
-in both models form a faint background. Color indicates the sign of the `X`
-coefficient in the extended model. Labels identify associations that are
-significant after adjustment. The horizontal zoom retains the complete
-trajectories of all associations significant in at least one model; extreme
-background trajectories may extend beyond the displayed range.
+in both models form a faint background. Each endpoint is colored by its own
+model's significance quadrant, with grey arrows from model 1 to model 2.
+The compact annotation gives the two upper-quadrant totals in model 1 and
+model 2, followed by the number of actual paired transitions from A+/M+ to
+A+/M- (A: association; M: Moran significance). For these transitions, an
+association remains significant while residual spatial autocorrelation is no
+longer detected. This count cannot be inferred from changes in quadrant totals.
+All valid pairs are retained as points; arrows are drawn only when the association
+is significant in at least one model.
+
+`plotMoranPPMigration()` matches genes and patches by identifier, retaining
+only valid common pairs and reporting omissions. Both fits must use the same
+predictor coding and patch partition; matching patch names alone cannot verify
+that the partition is identical. Different diagnostic graphs, including different
+`k`, can be compared. DE p-values are adjusted across the full selected
+coefficient's gene-patch family before matching; Moran adjustments are retained
+as supplied. Both plotting functions return customizable `ggplot` objects and
+also accept results from `patchDE.spe()` and `getMoranGlobal.spe()`.
+Use `color_by = "effect_sign"` to color points by coefficient sign instead;
+`annotate = FALSE` disables the migration annotation. Migration plot data use
+`_1` and `_2` suffixes, consistently with the input argument names. Set
+`display_cap = 6` to compress both axes and mark larger scores with triangles;
+this changes only the display, not p-values, classifications or counts. With
+`display_cap = NULL` (the default), the full range is shown.
 
 Movement from the upper-right to the upper-left quadrant indicates that an
 association remains significant while residual spatial autocorrelation is no
@@ -2616,91 +2621,15 @@ association with `X`; leftward movement indicates weaker evidence for residual
 spatial structure. These changes describe sensitivity to covariate adjustment,
 not proof that confounding has been removed. 
 
-```{r enriched-pp-migration, fig.width=15, fig.height=7, fig.cap="Migration of BH-adjusted p-values after spatial covariate adjustment. Open circles show the original model; arrows lead to filled points for the extended model. Opacity highlights associations with X that remain or become significant. Colors show the sign of the extended-model coefficient. Dashed lines mark adjusted p = 0.05 for both tests."}
+```{r enriched-pp-migration, fig.width=15, fig.height=7, fig.cap="Migration of BH-adjusted p-values after spatial covariate adjustment. Open circles show the original model; arrows lead to filled points for the extended model. Opacity highlights associations with X that remain or become significant. Colors show each endpoint's significance quadrant. Compact annotations show upper-quadrant totals in the two models and actual paired transitions from Association + / Moran + to Association + / Moran -. Dashed lines mark adjusted p = 0.05 for both tests."}
 #| fig-width: 15
 #| fig-height: 7
-pp_significance_level <- 0.05
-pp_transition_levels <- c(
-    "Not significant in either model", "Lost significance",
-    "Remained significant", "Became significant"
+plotMoranPPMigration(
+    de_1 = de_res, moran_1 = moran_res,
+    de_2 = enriched_de_res, moran_2 = enriched_moran_res,
+    predictor = "X",
+    model_labels = c("X only", "Extended")
 )
-
-pp_migration <- enriched_comparison |>
-    dplyr::filter(
-        is.finite(p_adjusted_original), is.finite(p_adjusted_enriched),
-        is.finite(p_adjusted_est_original), is.finite(p_adjusted_est_enriched),
-        is.finite(estimate_enriched)
-    ) |>
-    dplyr::mutate(
-        # Keep underflowed p-values plottable without dropping those pairs.
-        moran_before = -log10(pmax(p_adjusted_original, .Machine$double.xmin)),
-        moran_after = -log10(pmax(p_adjusted_enriched, .Machine$double.xmin)),
-        effect_before = -log10(pmax(p_adjusted_est_original, .Machine$double.xmin)),
-        effect_after = -log10(pmax(p_adjusted_est_enriched, .Machine$double.xmin)),
-        significant_before = p_adjusted_est_original < pp_significance_level,
-        significant_after = p_adjusted_est_enriched < pp_significance_level,
-        transition = factor(dplyr::case_when(
-            significant_before & significant_after ~ "Remained significant",
-            !significant_before & significant_after ~ "Became significant",
-            significant_before & !significant_after ~ "Lost significance",
-            TRUE ~ "Not significant in either model"
-        ), levels = pp_transition_levels),
-        effect_sign = dplyr::case_when(
-            estimate_enriched > 0 ~ "Positive",
-            estimate_enriched < 0 ~ "Negative",
-            TRUE ~ "Zero"
-        )
-    ) |>
-    # Draw the highlighted trajectories last so they remain visible.
-    dplyr::arrange(transition)
-
-pp_highlighted <- dplyr::filter(pp_migration, significant_before | significant_after)
-pp_xlim <- c(0, 1.05 * max(c(
-    -log10(pp_significance_level),
-    pp_highlighted$moran_before, pp_highlighted$moran_after
-)))
-
-ggplot(pp_migration, aes(color = effect_sign, alpha = transition)) +
-    geom_segment(
-        aes(x = moran_before, y = effect_before,
-            xend = moran_after, yend = effect_after),
-        arrow = grid::arrow(length = grid::unit(0.08, "inches"), type = "closed"),
-        linewidth = 0.35, show.legend = FALSE
-    ) +
-    geom_point(aes(x = moran_before, y = effect_before),
-        shape = 1, size = 1.5, show.legend = FALSE) +
-    geom_point(aes(x = moran_after, y = effect_after), size = 1.8) +
-    geom_hline(yintercept = -log10(pp_significance_level),
-        linetype = "dashed", color = "grey50") +
-    geom_vline(xintercept = -log10(pp_significance_level),
-        linetype = "dashed", color = "grey50") +
-    ggrepel::geom_text_repel(
-        data = dplyr::filter(pp_migration, significant_after),
-        aes(x = moran_after, y = effect_after,
-            label = paste0(gene, " - ", patch)),
-        alpha = 1, size = 3, max.overlaps = 20, seed = 123,
-        show.legend = FALSE
-    ) +
-    scale_color_manual(values = c(Positive = "red", Negative = "blue", Zero = "grey50")) +
-    scale_alpha_manual(values = c(
-        "Not significant in either model" = 0.02,
-        "Lost significance" = 0.15,
-        "Remained significant" = 0.85,
-        "Became significant" = 1
-    ), drop = FALSE) +
-    guides(
-        color = guide_legend(override.aes = list(alpha = 1)),
-        alpha = guide_legend(override.aes = list(color = "black", size = 3))
-    ) +
-    coord_cartesian(xlim = pp_xlim) +
-    theme_minimal() +
-    theme(legend.position = "bottom") +
-    labs(
-        x = "-log10(BH-adjusted p-value for residual Moran's I)",
-        y = "-log10(BH-adjusted p-value for association with X)",
-        color = "Extended-model effect", alpha = "Association with X",
-        subtitle = "Open circle: original model; arrow and filled point: extended model"
-    )
 ```
 
 ### Revisit the selected gene and region
@@ -3724,154 +3653,66 @@ into the joint diagnostic view introduced by the pp-plots. Columns show the
 requested number of patches and rows show `k`. Open points represent the
 X-only model, filled points the extended model, and arrows connect the same
 patch-gene pair.
-Colors identify the four significance quadrants. The shaded upper-left region
-highlights significant associations with `X` without detected residual spatial
+Colors identify the four significance quadrants. The green upper-left quadrant
+identifies significant associations with `X` without detected residual spatial
 autocorrelation. This is a more reassuring diagnostic outcome, but a
 non-significant Moran test does not establish that spatial dependence is absent.
 
 ```{r enriched-grid-pp-summary-data}
-robustness_pp_level <- 0.05
-robustness_pp_cutoff <- -log10(robustness_pp_level)
-robustness_pp_display_cap <- 6
-robustness_pp_quadrants <- c(
-    "X significant; Moran not significant",
-    "X and Moran significant",
-    "Moran significant; X not significant",
-    "Neither significant"
-)
-robustness_pp_colors <- setNames(
-    c("#238B45", "#D73027", "#FDAE61", "grey65"), robustness_pp_quadrants
-)
+# Reconstruct the standard DE input from each full precalculated coefficient table.
+# Retain missing entries and the complete family for BH adjustment before matching.
+grid_pp_de <- function(effects) {
+    genes <- unique(effects$gene)
+    patches <- unique(effects$patch)
+    stopifnot(!anyDuplicated(effects[c("gene", "patch")]))
+    empty <- matrix(NA_real_, length(genes), length(patches),
+        dimnames = list(genes, patches))
+    estimates <- p_values <- empty
+    index <- cbind(match(effects$gene, genes), match(effects$patch, patches))
+    estimates[index] <- effects$estimate
+    p_values[index] <- effects$p_value_est
+    list(X = list(ests = estimates, pvals = p_values))
+}
+robustness_pp_de <- lapply(enriched_grid$results, function(configuration) {
+    lapply(model_levels, function(model_name) {
+        grid_pp_de(configuration$effects[configuration$effects$model == model_name, ])
+    })
+})
 
-robustness_pp_pairs <- robustness_moran_pairs |>
-    dplyr::filter(
-        status_original == "ok", status_enriched == "ok",
-        is.finite(p_adjusted_original), is.finite(p_adjusted_enriched),
-        gene %in% robustness_x_common_genes
-    ) |>
-    dplyr::select(npatches, k, patch, gene,
-        moran_p_original = p_adjusted_original,
-        moran_p_enriched = p_adjusted_enriched) |>
-    dplyr::inner_join(
-        robustness_effect_pairs |>
-            dplyr::select(npatches, patch, gene,
-                x_p_original = p_adjusted_est_original,
-                x_p_enriched = p_adjusted_est_enriched),
-        by = c("npatches", "patch", "gene")
-    ) |>
-    dplyr::mutate(
-        x_original = -log10(pmax(moran_p_original, .Machine$double.xmin)),
-        x_enriched = -log10(pmax(moran_p_enriched, .Machine$double.xmin)),
-        y_original = -log10(pmax(x_p_original, .Machine$double.xmin)),
-        y_enriched = -log10(pmax(x_p_enriched, .Machine$double.xmin)),
-        highlight = x_p_original < robustness_pp_level |
-            x_p_enriched < robustness_pp_level
-    )
-robustness_pp_points <- dplyr::bind_rows(
-    robustness_pp_pairs |>
-        dplyr::transmute(npatches, k, patch, gene, highlight,
-            stage = "Original", moran_p = moran_p_original, x_p = x_p_original,
-            x = x_original, y = y_original),
-    robustness_pp_pairs |>
-        dplyr::transmute(npatches, k, patch, gene, highlight,
-            stage = "Extended", moran_p = moran_p_enriched, x_p = x_p_enriched,
-            x = x_enriched, y = y_enriched)
-) |>
-    dplyr::mutate(
-        stage = factor(stage, levels = c("Original", "Extended")),
-        x_significant = x_p < robustness_pp_level,
-        moran_significant = moran_p < robustness_pp_level,
-        quadrant = factor(dplyr::case_when(
-            x_significant & !moran_significant ~ robustness_pp_quadrants[1],
-            x_significant & moran_significant ~ robustness_pp_quadrants[2],
-            !x_significant & moran_significant ~ robustness_pp_quadrants[3],
-            TRUE ~ robustness_pp_quadrants[4]
-        ), levels = robustness_pp_quadrants),
-        capped = x > robustness_pp_display_cap | y > robustness_pp_display_cap,
-        point_style = paste0(stage, ifelse(capped, " capped", "")),
-        display_x = pmin(x, robustness_pp_display_cap),
-        display_y = pmin(y, robustness_pp_display_cap)
-    ) |>
-    dplyr::arrange(highlight, stage)
-robustness_pp_counts <- robustness_pp_points |>
-    dplyr::group_by(npatches, k, stage) |>
-    dplyr::summarise(
-        n_pairs = dplyr::n(),
-        x_only = sum(x_significant & !moran_significant),
-        both = sum(x_significant & moran_significant),
-        moran_only = sum(!x_significant & moran_significant),
-        neither = sum(!x_significant & !moran_significant),
-        .groups = "drop"
-    )
-robustness_pp_annotations <- robustness_pp_counts |>
-    dplyr::filter(stage == "Original") |>
-    dplyr::select(-stage) |>
-    dplyr::inner_join(
-        robustness_pp_counts |>
-            dplyr::filter(stage == "Extended") |>
-            dplyr::select(-stage),
-        by = c("npatches", "k"), suffix = c("_original", "_enriched")
-    ) |>
-    dplyr::mutate(label = sprintf(
-        "X+/Moran−: %s → %s\nX+/Moran+: %s → %s",
-        x_only_original, x_only_enriched, both_original, both_enriched
-    ))
+# npatches varies across columns; k varies across rows. Every comparison uses
+# the two models within one patch partition, not pairs from different partitions.
+robustness_pp_scenarios <- expand.grid(
+    npatches = npatches_values, k = grid_k_values
+)
+robustness_pp_plots <- Map(function(n, neighbors) {
+    configuration <- enriched_grid$results[[as.character(n)]]
+    models <- robustness_pp_de[[as.character(n)]]
+    moran <- configuration$moran
+    selected <- moran$k == neighbors & moran$gene %in% robustness_x_common_genes
+    plotMoranPPMigration(
+        de_1 = models[[1]], moran_1 = moran[selected & moran$model == model_levels[1], ],
+        de_2 = models[[2]], moran_2 = moran[selected & moran$model == model_levels[2], ],
+        predictor = "X", model_labels = model_levels, display_cap = 6
+    ) +
+        labs(title = sprintf("npatches = %d; k = %d", n, neighbors), subtitle = NULL,
+            x = if (neighbors == tail(grid_k_values, 1)) "-log10 Moran adjusted p" else NULL,
+            y = if (n == npatches_values[1]) "-log10 association adjusted p" else NULL) +
+        guides(alpha = "none", color = if (n == npatches_values[1] &&
+            neighbors == grid_k_values[1]) {
+            guide_legend(ncol = 2, override.aes = list(alpha = 1, shape = 16))
+        } else "none") +
+        theme(text = element_text(size = 9), panel.grid.minor = element_blank())
+}, robustness_pp_scenarios$npatches, robustness_pp_scenarios$k)
 ```
 
-```{r enriched-grid-pp-summary, fig.width=12, fig.height=9, fig.cap="Joint association and residual diagnostics across spatial scales. Axes show negative-log10 BH-adjusted p-values for Moran's I (horizontal) and the X coefficient (vertical); dashed lines mark p = 0.05. The shaded upper-left quadrant indicates an association with X without detected residual spatial autocorrelation. Open points show X-only fits, filled points extended fits, and arrows connect pairs with a significant X association in either model. Opacity highlights these pairs. Triangles identify scores capped at six for display; all counts use uncapped p-values. Panel annotations give upper-quadrant counts from the original to the extended model. Comparisons use the same valid patch-gene pairs in both models, with original BH adjustments retained."}
-#| fig-width: 12
-#| fig-height: 9
-ggplot() +
-    annotate("rect", xmin = 0, xmax = robustness_pp_cutoff,
-        ymin = robustness_pp_cutoff, ymax = robustness_pp_display_cap,
-        fill = "#238B45", alpha = 0.07) +
-    geom_hline(yintercept = robustness_pp_cutoff,
-        linetype = "dashed", color = "grey50") +
-    geom_vline(xintercept = robustness_pp_cutoff,
-        linetype = "dashed", color = "grey50") +
-    geom_segment(
-        data = dplyr::filter(robustness_pp_pairs, highlight),
-        aes(x = pmin(x_original, robustness_pp_display_cap),
-            y = pmin(y_original, robustness_pp_display_cap),
-            xend = pmin(x_enriched, robustness_pp_display_cap),
-            yend = pmin(y_enriched, robustness_pp_display_cap)),
-        arrow = grid::arrow(length = grid::unit(0.04, "inches"), type = "closed"),
-        linewidth = 0.3, color = "grey40", alpha = 0.35
-    ) +
-    geom_point(
-        data = robustness_pp_points,
-        aes(display_x, display_y, color = quadrant,
-            alpha = highlight, shape = point_style), size = 1
-    ) +
-    geom_label(
-        data = robustness_pp_annotations,
-        aes(x = robustness_pp_display_cap * 0.96,
-            y = robustness_pp_display_cap * 0.96, label = label),
-        hjust = 1, vjust = 1, size = 2.7, fill = "white", linewidth = 0
-    ) +
-    facet_grid(k ~ npatches, labeller = label_both) +
-    scale_color_manual(values = robustness_pp_colors, drop = FALSE) +
-    scale_alpha_manual(values = c("FALSE" = 0.015, "TRUE" = 0.85), guide = "none") +
-    scale_shape_manual(values = c("Original" = 1, "Original capped" = 2,
-        "Extended" = 16, "Extended capped" = 17), guide = "none") +
-    scale_x_continuous(breaks = 0:robustness_pp_display_cap,
-        labels = c(0:(robustness_pp_display_cap - 1),
-            paste0("≥", robustness_pp_display_cap))) +
-    scale_y_continuous(breaks = 0:robustness_pp_display_cap,
-        labels = c(0:(robustness_pp_display_cap - 1),
-            paste0("≥", robustness_pp_display_cap))) +
-    coord_cartesian(xlim = c(0, robustness_pp_display_cap),
-        ylim = c(0, robustness_pp_display_cap)) +
-    guides(color = guide_legend(ncol = 2,
-        override.aes = list(shape = 16, alpha = 1, size = 2.5))) +
-    theme_minimal(base_size = 10) +
-    theme(panel.grid.minor = element_blank(), legend.position = "bottom") +
-    labs(
-        x = "-log10(BH-adjusted p-value for residual Moran's I)",
-        y = "-log10(BH-adjusted p-value for association with X)",
-        color = NULL, title = "Association with X and residual spatial structure",
-        subtitle = "Open: X only; filled: extended model; arrows: original to extended"
-    )
+```{r enriched-grid-pp-summary, fig.width=12, fig.height=10, fig.cap="Joint association and residual diagnostics across spatial scales, drawn with plotMoranPPMigration(). Columns show npatches and rows show k. Axes show negative-log10 BH-adjusted p-values for residual Moran's I (horizontal) and the X coefficient (vertical). Open points show X-only fits; filled points show extended fits. Colors identify each point's significance quadrant. Small grey arrows connect only pairs with a significant association in at least one model; the other pairs remain as background points. Triangles mark scores greater than six, capped for display. In each annotation, the first two lines give quadrant totals in models 1 and 2, and the third counts actual A+/M+ to A+/M- paired transitions (A: association; M: Moran significance). All counts and classifications use uncapped p-values; BH adjustments are calculated over the full original families before selecting the displayed genes and valid common pairs."}
+patchwork::wrap_plots(
+    robustness_pp_plots, ncol = length(npatches_values), guides = "collect"
+) +
+    patchwork::plot_annotation(
+        title = "Association with X and residual spatial structure",
+        subtitle = "Open: X only; filled: extended model; arrows: model 1 to model 2"
+    ) & theme(legend.position = "bottom")
 ```
 
 The upper-left quadrant should be considered alongside the number of
