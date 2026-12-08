@@ -127,7 +127,7 @@ test_that("patchMetaAnalysis.spe matches getPatchAttributes/patchMetaAnalysis on
   expect_equal(result$W, W)
 })
 
-test_that("moranTest.spe matches moranTest on the matrix workflow", {
+test_that("getMoranGlobal.spe matches getMoranGlobal on the matrix workflow", {
   patch <- rep(c("1", "2"), length.out = ncol(spe))
   spe_patch <- spe
   SummarizedExperiment::colData(spe_patch)$patch <- patch
@@ -140,21 +140,51 @@ test_that("moranTest.spe matches moranTest on the matrix workflow", {
     verbose = FALSE
   )
 
-  result <- moranTest.spe(
-    de_result$spe, k = 5, n_permutations = 19,
+  result <- getMoranGlobal.spe(
+    de_result$spe, k = 5, n_permutations = 19, verbose = FALSE,
     BPPARAM = BiocParallel::SerialParam(RNGseed = 99)
   )
 
   expected_residuals <- t(SummarizedExperiment::assay(de_result$spe, "residuals"))
-  expected <- moranTest(
+  expected <- getMoranGlobal(
     residuals = expected_residuals,
     xy = SpatialExperiment::spatialCoords(de_result$spe),
     patch = SummarizedExperiment::colData(de_result$spe)$patch,
     k = 5,
     n_permutations = 19,
-    BPPARAM = BiocParallel::SerialParam(RNGseed = 99)
+    BPPARAM = BiocParallel::SerialParam(RNGseed = 99), verbose = FALSE
   )
   expect_equal(result, expected)
+})
+
+test_that("getMoranGlobal.spe uses descriptive Moran calculations by default", {
+  patch <- rep(c("1", "2"), length.out = ncol(spe))
+  spe_patch <- spe
+  SummarizedExperiment::colData(spe_patch)$patch <- patch
+
+  de_result <- patchDE.spe(
+    spe_patch,
+    predictor_cols = "distance_to_fibroblast",
+    method = "limma",
+    return_residuals = TRUE,
+    verbose = FALSE
+  )
+
+  result <- expect_silent(
+    getMoranGlobal.spe(de_result$spe, k = 5, verbose = FALSE)
+  )
+  expected <- getMoranGlobal(
+    residuals = t(SummarizedExperiment::assay(de_result$spe, "residuals")),
+    xy = SpatialExperiment::spatialCoords(de_result$spe),
+    patch = SummarizedExperiment::colData(de_result$spe)$patch,
+    k = 5,
+    verbose = FALSE
+  )
+
+  expect_equal(result, expected)
+  expect_true(all(result$n_permutations == 0L))
+  expect_true(all(is.na(result$p_value)))
+  expect_true(all(is.na(result$p_adjusted)))
 })
 
 test_that("getPatches.spe on a further cell-subsetted SpatialExperiment matches the matrix workflow", {
@@ -186,10 +216,10 @@ test_that("getPatches.spe on a further cell-subsetted SpatialExperiment matches 
   )
 })
 
-test_that("moranTest.spe on a gene-subsetted SpatialExperiment matches the matrix workflow", {
-  # Mirrors the row-subsetting shown in moranTest.spe's own @examples
+test_that("getMoranGlobal.spe on a gene-subsetted SpatialExperiment matches the matrix workflow", {
+  # Mirrors the row-subsetting shown in getMoranGlobal.spe's own @examples
   # (`de_result$spe[1:10, ]`), checking that subsetting genes after patchDE.spe
-  # correctly subsets the residuals assay passed on to moranTest.spe.
+  # correctly subsets the residuals assay passed on to getMoranGlobal.spe.
   patch <- rep(c("1", "2"), length.out = ncol(spe))
   spe_patch <- spe
   SummarizedExperiment::colData(spe_patch)$patch <- patch
@@ -203,19 +233,19 @@ test_that("moranTest.spe on a gene-subsetted SpatialExperiment matches the matri
   )
   spe_gene_sub <- de_result$spe[1:10, ]
 
-  result <- moranTest.spe(
-    spe_gene_sub, k = 5, n_permutations = 19,
+  result <- getMoranGlobal.spe(
+    spe_gene_sub, k = 5, n_permutations = 19, verbose = FALSE,
     BPPARAM = BiocParallel::SnowParam(workers = 2, RNGseed = 99)
   )
 
   expected_residuals <- t(SummarizedExperiment::assay(spe_gene_sub, "residuals"))
-  expected <- moranTest(
+  expected <- getMoranGlobal(
     residuals = expected_residuals,
     xy = SpatialExperiment::spatialCoords(spe_gene_sub),
     patch = SummarizedExperiment::colData(spe_gene_sub)$patch,
     k = 5,
     n_permutations = 19,
-    BPPARAM = BiocParallel::SerialParam(RNGseed = 99)
+    BPPARAM = BiocParallel::SerialParam(RNGseed = 99), verbose = FALSE
   )
   expect_equal(result, expected)
 })

@@ -18,11 +18,16 @@ This folder is for ad hoc method development and tuning experiments.
   identifies parameter rules associated with those results. Independent
   configurations run in parallel on macOS/Linux; set `SPACEMOSAIC_WORKERS` to
   control the number of worker processes.
-- moran_toy_example.R: minimal reproducible `patchDE()` to `moranTest()`
+- moran_toy_example.R: minimal reproducible `patchDE()` to `getMoranGlobal()`
   workflow with a spatially structured gene and a noise control. It prints the
   gene-by-patch results, writes `dev/runs/moran_toy_example.pdf`, and performs
   lightweight smoke checks. Set `SPACEMOSAIC_MORAN_PLOT` to use a different
   plot path; formal regression coverage remains in `tests/testthat/`.
+- benchmark_moran_blocks.R: simulated comparison of the current descriptive
+  Moran path and a prototype processing 64, 256 or 1024 genes together. Runs
+  statistic-only and single-patch end-to-end timings, checks numerical
+  equivalence and invalid-input statuses, and saves timings, cumulative R
+  allocation measurements and a plot under `dev/runs/moran_blocks_benchmark/`.
 - DE_comparison.Rmd: the single report for the `hastyDE()` / `limmaDE()`
   comparison. Introduces the original mouse-colon analysis and why it motivated
   the small-patch simulation, then presents calibration and numerical checks
@@ -44,7 +49,7 @@ This folder is for ad hoc method development and tuning experiments.
 - benchmark_patch_parallelization.R: synthetic benchmark comparing serial,
   two-worker, and four-worker execution. It measures both `hasty` and `limma`
   `patchDE()` backends with many small patches and fewer larger patches, plus
-  `moranTest()` with many patches. Raw timings are written to
+  `getMoranGlobal()` with many patches. Raw timings are written to
   `dev/runs/parallel_patch_benchmark.csv` and a summary figure to
   `dev/runs/parallel_patch_benchmark.pdf`; workload sizes, repetitions, workers,
   and permutation count are configurable through the environment variables at

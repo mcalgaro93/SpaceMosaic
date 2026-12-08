@@ -28,10 +28,10 @@ flowchart TD
     E --> F[Per-patch DE results]
 
     E -.->|return_residuals = TRUE| R[Within-patch residuals]
-    R -.-> MI[moranTest]
+    R -.-> MI[getMoranGlobal]
     D -.-> MI
     XY -.-> MI
-    MI --> MD[Moran's I + permutation p-values]
+    MI --> MD[Moran's I]
     
     B --> G[getPatchAttributes]
     D --> G
@@ -58,7 +58,9 @@ flowchart TD
 | 2 | `getPatches()` | Iteratively partition cells into contiguous elliptical patches that maximize within-patch variance of X while preserving Z-homogeneity |
 | 2a | `getPatchDiagnostics()` | Report patch size, within-patch variation in X, robust multi-k spatial connectivity, final membership stability, and assignment coverage |
 | 3 | `patchDE()` | Run fast OLS-based DE simultaneously for all genes within each patch |
-| 3a (optional) | `moranTest()` | Test selected genes for residual spatial autocorrelation within patches using permutation-based Moran's I |
+| 3a (optional) | `getMoranGlobal()` | Screen residual spatial autocorrelation within patches using Moran's I, optionally with permutation inference or an analytical OLS correction |
+| 3b (optional) | `getMoranLocal()` | Inspect cell-level spatial lags, local Moran statistics and descriptive quadrants for selected genes and patches |
+| 3c (optional) | `plotMoranResiduals()`, `plotMoranLocal()`, `plotMoranQuadrants()`, `plotMoranScatter()` | Create extensible ggplot maps of residuals, local Moran values and quadrants, and scatterplots for one gene; spatial maps support multiple complete patches, while scatterplots require one complete patch |
 | 4 | `getPatchAttributes()` | Summarize Z across cells in each patch to get a patch-level characteristics matrix W |
 | 5 | `patchMetaAnalysis()` | For each patch, find K nearest neighbors in W-space, compute a Bayesian posterior update, and detect spatial subgroups of significant patches |
 | 6 | `summarizeSubgroups()` | For each gene × subgroup, report effect sizes and enrichment of user-provided metadata variables |

@@ -1,10 +1,10 @@
-# Benchmark patch-level parallelization in patchDE() and moranTest().
+# Benchmark patch-level parallelization in patchDE() and getMoranGlobal().
 #
 # Run from the repository root:
 #   Rscript dev/benchmark_patch_parallelization.R
 #
 # patchDE covers many small patches and fewer larger patches, using both DE
-# methods. moranTest uses the many-small-patches scenario.
+# methods. getMoranGlobal uses the many-small-patches scenario.
 #
 # Optional environment variables:
 #   SPACEMOSAIC_BENCH_WORKERS=1,2,4
@@ -136,7 +136,7 @@ time_patch_de <- function(data, method, n_workers) {
 
 time_moran <- function(data, residuals, n_workers) {
   elapsed <- system.time({
-    value <- moranTest(
+    value <- getMoranGlobal(
       residuals = residuals, xy = data$xy, patch = data$patch,
       n_permutations = n_permutations,
       BPPARAM = make_backend(n_workers, seed = 20260916L)
@@ -199,7 +199,7 @@ for (scenario_index in seq_len(nrow(scenarios))) {
     for (repeat_index in seq_len(n_repeats)) {
       for (n_workers in workers) {
         message(sprintf(
-          "moranTest/%s: repeat %d/%d, workers = %d",
+          "getMoranGlobal/%s: repeat %d/%d, workers = %d",
           scenario$scenario, repeat_index, n_repeats, n_workers
         ))
         result <- time_moran(data, residual_fit$residuals, n_workers)
@@ -207,13 +207,13 @@ for (scenario_index in seq_len(nrow(scenarios))) {
           reference <- result$value
         } else if (!identical(result$value, reference)) {
           stop(
-            "moranTest returned different results with ", n_workers,
+            "getMoranGlobal returned different results with ", n_workers,
             " worker(s).", call. = FALSE
           )
         }
         row_index <- row_index + 1L
         rows[[row_index]] <- data.frame(
-          scenario = scenario$scenario, operation = "moranTest",
+          scenario = scenario$scenario, operation = "getMoranGlobal",
           method = "permutation", workers = n_workers,
           repetition = repeat_index, elapsed_seconds = result$elapsed,
           n_cells = scenario$n_cells, n_genes = moran_gene_count,
@@ -255,7 +255,7 @@ message("Raw benchmark results written to ", output_path)
 summary_table$benchmark <- ifelse(
   summary_table$operation == "patchDE",
   paste0("patchDE (", summary_table$method, ")"),
-  "moranTest"
+  "getMoranGlobal"
 )
 scenario_labels <- c(
   fewer_large = "Fewer, larger patches",
