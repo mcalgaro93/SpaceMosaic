@@ -6,9 +6,11 @@
 # result-table assembly. Neither comparison includes fitting the OLS model.
 # Rprofmem reports cumulative R allocations, NOT peak RAM or all native memory.
 
-required <- c("Matrix", "FNN", "cli")
+required <- c("Matrix", "FNN", "cli", "BiocParallel")
 stopifnot(all(vapply(required, requireNamespace, logical(1), quietly = TRUE)))
 source("R/getPatches.R")
+source("R/moranParallel.R")
+source("R/moranBlocks.R")
 source("R/moran.R")
 
 output_dir <- file.path("dev", "runs", "moran_blocks_benchmark")

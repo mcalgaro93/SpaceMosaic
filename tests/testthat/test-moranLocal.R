@@ -66,6 +66,38 @@ test_that("local Moran is scale invariant while centered residuals and lags reta
   expect_equal(original$local_i, z_standardized * as.numeric(W %*% z_standardized))
 })
 
+test_that("numeric NaN patch IDs retain unassigned cells and literal NaN IDs remain valid", {
+  xy <- cbind(x = c(0, 1, 3, 7, 11, 15), y = rep(0, 6))
+  residuals <- cbind(a = c(-3, -1, 1, 3, 7, 9), b = c(3, 1, -1, -3, 2, 4))
+  rownames(residuals) <- paste0("cell_", 1:6)
+  patch <- c(1, 1, 1, 1, NaN, NA_real_)
+  spe <- SpatialExperiment::SpatialExperiment(
+    assays = list(residuals = t(residuals)), spatialCoords = xy,
+    colData = S4Vectors::DataFrame(patch = patch)
+  )
+  for (method in c("none", "ols")) {
+    predictors <- if (method == "ols") data.frame(row.names = 1:6) else NULL
+    result <- getMoranLocal(residuals, xy, patch, k = 1,
+      inference_method = method, df = predictors, verbose = FALSE)
+    expected <- getMoranLocal(residuals, xy, c("1", "1", "1", "1", NA, NA), k = 1,
+      inference_method = method, df = predictors, verbose = FALSE)
+    expect_identical(result, expected)
+    expect_equal(nrow(result), length(residuals))
+    expect_identical(result$cell_id, rep(rownames(residuals), 2))
+    missing <- result$cell_index %in% 5:6
+    expect_true(all(is.na(result$patch[missing])))
+    expect_true(all(result$status[missing] == "unassigned cell"))
+    expect_true(all(is.na(result$local_i[missing])))
+    wrapper <- getMoranLocal.spe(spe, k = 1, inference_method = method,
+      predictor_cols = if (method == "ols") character(0) else NULL, verbose = FALSE)
+    expect_identical(wrapper, result)
+  }
+  literal <- getMoranLocal(residuals, xy, rep("NaN", 6), k = 1, verbose = FALSE)
+  expect_equal(nrow(literal), length(residuals))
+  expect_true(all(literal$patch == "NaN"))
+  expect_true(all(literal$status == "ok"))
+})
+
 test_that("local Moran retains invalid combinations without changing the graph", {
   xy <- cbind(x = 1:8, y = rep(0, 8))
   r <- cbind(valid = c(-2, 0, 2, 1, 2, 3, 4, 5), constant = rep(0, 8),

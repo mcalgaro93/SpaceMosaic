@@ -37,10 +37,14 @@ if (!file.exists("DESCRIPTION") ||
   stop("Run this script from the SpaceMosaic repository root.", call. = FALSE)
 }
 
-source("R/DE.R")
-source("R/limmaDE.R")
-source("R/getPatches.R")
-source("R/moran.R")
+# Keep the sourced helpers in a shared environment that can be serialized to
+# workers; recursive helper calls cannot rely on the workers' global environment.
+source_env <- new.env()
+for (file in c("DE", "limmaDE", "getPatches", "moranParallel", "moranBlocks", "moran")) {
+  sys.source(file.path("R", paste0(file, ".R")), envir = source_env)
+}
+patchDE <- source_env$patchDE
+getMoranGlobal <- source_env$getMoranGlobal
 
 read_integer <- function(name, default, minimum = 1L) {
   value <- suppressWarnings(as.integer(Sys.getenv(name, unset = default)))

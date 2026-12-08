@@ -133,6 +133,7 @@ getMoranLocal <- function(residuals, xy, patch = NULL, k = 10L,
   inputs <- .prepareMoranInputs(residuals, xy, patch, k, verbose)
   residuals <- inputs$residuals
   patch <- as.character(inputs$patch)
+  patch[is.na(inputs$patch)] <- NA_character_
   k <- inputs$k
   n <- nrow(residuals)
   if (is.null(cell_ids)) cell_ids <- rownames(xy)
