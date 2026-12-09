@@ -1269,3 +1269,112 @@ getMoranGlobal.sd <- function(sd, assay_name = "residuals",
     )
     .sdSetTable(sd, patch_table, patch_sce)
 }
+
+#' Calculate local Moran diagnostics for a SpatialData object
+#'
+#' getMoranLocal() method for \code{SpatialData} objects. Extracts residuals
+#' from the specified assay of \code{tables(sd)[[table]]}, spatial coordinates
+#' from the shapes or labels element it annotates and patch assignments from
+#' its \code{colData}, then calls [getMoranLocal()]. Optional OLS inference
+#' uses `predictor_cols` as in [patchDE.sd()]. Cell identifiers are taken from
+#' \code{colnames(tables(sd)[[table]])}.
+#'
+#' Unlike [getMoranGlobal.sd()], the result is not stored in `sd`: it has one
+#' row per cell and gene, and is the input expected by [plotMoranLocal()],
+#' [plotMoranQuadrants()], [plotMoranResiduals()] and [plotMoranScatter()].
+#' Subset genes or complete patches of the table to limit its size.
+#'
+#' @param sd A \code{SpatialData} object.
+#' @param assay_name Character; name of the assay in \code{tables(sd)[[table]]}
+#'   containing the values to test (e.g. Pearson residuals). Default
+#'   \code{"residuals"}.
+#' @param patch_column Name of the column in `colData(tables(sd)[[table]])`
+#'   where patch assignments are stored. Default `"patch"`.
+#' @param predictor_cols Character vector naming the columns of
+#'   `colData(tables(sd)[[table]])` used as predictors in the fitted
+#'   regression, as in [patchDE.sd()]. Required for
+#'   `inference_method = "ols"`; otherwise must be NULL. An empty character
+#'   vector specifies an intercept-only model.
+#' @inheritParams getMoranLocal
+#' @inheritParams embedCellNeighborhoods.sd
+#' @param verbose Logical; report the workload and show progress over patches.
+#' @return The cell-level data frame described in [getMoranLocal()].
+#'   `cell_index` refers to the columns of `tables(sd)[[table]]`.
+#' @seealso [getMoranLocal()], [getMoranLocal.spe()], [getMoranGlobal.sd()]
+#'
+#' @importFrom SummarizedExperiment assayNames assay colData
+#'
+#' @examplesIf requireNamespace("spatialdataR", quietly = TRUE)
+#' library(SpatialExperiment)
+#' library(spatialdataR)
+#' spe <- readRDS(system.file("extdata", "cosmx_carcinoma.rds", package = "SpaceMosaic"))
+#' spe <- spe[1:10, spe$celltype == "Cancer.cells"]
+#' sd <- spe_to_spatialdata(spe)
+#' sd <- getPatches.sd(
+#'   sd = sd,
+#'   X = "distance_to_fibroblast",
+#'   npatches = 50
+#' )
+#' sd <- patchDE.sd(sd,
+#'   predictor_cols = "distance_to_fibroblast",
+#'   return_residuals = TRUE
+#' )
+#' local <- getMoranLocal.sd(sd, inference_method = "ols",
+#'   predictor_cols = "distance_to_fibroblast", verbose = FALSE)
+#' head(local)
+#' @export
+getMoranLocal.sd <- function(sd, assay_name = "residuals",
+                             patch_column = "patch", k = 10L,
+                             inference_method = c("none", "ols"),
+                             alternative = c("two.sided", "greater", "less"),
+                             p_adjust_method = "BH",
+                             adjustment_scope = c("global", "patch", "gene"),
+                             verbose = TRUE, predictor_cols = NULL,
+                             BPPARAM = BiocParallel::SerialParam(),
+                             table = 1) {
+
+    .require_spatialdataR()
+    .check_sd(sd)
+    sce <- spatialdataR::table(sd, table)
+
+    if (!is.character(assay_name) || length(assay_name) != 1L || is.na(assay_name)) {
+      stop("'assay_name' must be a single character string.")
+    }
+    if (!assay_name %in% assayNames(sce)) {
+      stop(sprintf("'%s' not found in assay names of 'tables(sd)[[table]]'. Available assays: %s",
+                   assay_name, paste(assayNames(sce), collapse = ", ")))
+    }
+    if (!is.character(patch_column) || length(patch_column) != 1L ||
+        is.na(patch_column)) {
+      stop("'patch_column' must be a single character string.")
+    }
+    if (!patch_column %in% colnames(colData(sce))) {
+      stop(sprintf("'%s' not found in colData(tables(sd)[[table]]). Available: %s",
+                   patch_column, paste(colnames(colData(sce)), collapse = ", ")))
+    }
+
+    inference_method <- match.arg(inference_method)
+    df <- NULL
+    if (inference_method == "ols") {
+      if (is.null(predictor_cols) || !is.character(predictor_cols) ||
+          anyNA(predictor_cols) || anyDuplicated(predictor_cols)) {
+        stop("predictor_cols must be a character vector of colData names.")
+      }
+      missing_cols <- setdiff(predictor_cols, colnames(colData(sce)))
+      if (length(missing_cols) > 0L) {
+        stop("The following predictor_cols are not columns of colData(tables(sd)[[table]]): ",
+             paste(missing_cols, collapse = ", "))
+      }
+      df <- as.data.frame(colData(sce)[, predictor_cols, drop = FALSE])
+    } else if (!is.null(predictor_cols)) {
+      stop("predictor_cols is only used when inference_method = 'ols'.")
+    }
+
+    getMoranLocal(residuals = t(assay(sce, assay_name)),
+                  xy = .sdCoords(sd, sce),
+                  patch = colData(sce)[[patch_column]],
+                  k = k, inference_method = inference_method,
+                  alternative = alternative, p_adjust_method = p_adjust_method,
+                  adjustment_scope = adjustment_scope, verbose = verbose,
+                  df = df, BPPARAM = BPPARAM)
+}

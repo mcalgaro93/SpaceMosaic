@@ -761,6 +761,52 @@ test_that(".sd wrappers give informative errors on invalid input", {
   expect_error(getMoranGlobal.sd(sd), "not found in assay names")
 })
 
+test_that("getMoranLocal.sd matches getMoranLocal.spe", {
+  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
+
+  de_spe <- patchDE.spe(
+    obj$spe, predictor_cols = "distance_to_fibroblast", method = "limma",
+    return_residuals = TRUE, verbose = FALSE
+  )
+  sd_de <- patchDE.sd(
+    obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
+    return_residuals = TRUE, verbose = FALSE
+  )
+  # Keep the cell-level output small.
+  spatialdataR::table(sd_de, "table") <- sd_table(sd_de)[1:3, ]
+
+  expected <- getMoranLocal.spe(de_spe$spe[1:3, ], k = 5, verbose = FALSE)
+  result <- getMoranLocal.sd(sd_de, k = 5, verbose = FALSE)
+  expect_equal(result, expected)
+  expect_identical(unique(result$cell_id), colnames(sd_table(sd_de)))
+
+  expected <- getMoranLocal.spe(de_spe$spe[1:3, ], k = 5,
+                                inference_method = "ols",
+                                predictor_cols = "distance_to_fibroblast",
+                                verbose = FALSE)
+  result <- getMoranLocal.sd(sd_de, k = 5, inference_method = "ols",
+                             predictor_cols = "distance_to_fibroblast",
+                             verbose = FALSE)
+  expect_equal(result, expected)
+  expect_true(any(result$inference_status == "ok"))
+})
+
+test_that("getMoranLocal.sd validates its inputs", {
+  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
+  expect_error(getMoranLocal.sd(obj$sd, verbose = FALSE),
+               "not found in assay names")
+  expect_error(getMoranLocal.sd(obj$sd, assay_name = "logcounts",
+                                patch_column = "nope", verbose = FALSE),
+               "not found in colData")
+  expect_error(getMoranLocal.sd(obj$sd, assay_name = "logcounts",
+                                inference_method = "ols", verbose = FALSE),
+               "predictor_cols must be")
+  expect_error(getMoranLocal.sd(obj$sd, assay_name = "logcounts",
+                                predictor_cols = "distance_to_fibroblast",
+                                verbose = FALSE),
+               "only used when inference_method")
+})
+
 test_that(".sd wrappers take coordinates from a labels element", {
   # The table of spatialdataR's blobs example annotates a labels element.
   blobs <- suppressMessages(spatialdataR::readSpatialData(
