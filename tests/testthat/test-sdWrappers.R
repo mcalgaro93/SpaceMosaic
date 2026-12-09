@@ -440,6 +440,31 @@ test_that("patchDE.sd matches patchDE.spe", {
   )
 })
 
+test_that("patchDE.sd gives the same results for dense and sparse assays", {
+  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
+  sd_dense <- obj$sd
+  sce <- sd_table(sd_dense)
+  SummarizedExperiment::assay(sce, "logcounts") <-
+    as.matrix(SummarizedExperiment::assay(sce, "logcounts"))
+  spatialdataR::table(sd_dense, "table") <- sce
+
+  sparse <- patchDE.sd(
+    obj$sd, predictor_cols = "distance_to_fibroblast", resid_mse = TRUE,
+    return_residuals = TRUE, verbose = FALSE
+  )
+  dense <- patchDE.sd(
+    sd_dense, predictor_cols = "distance_to_fibroblast", resid_mse = TRUE,
+    return_residuals = TRUE, verbose = FALSE
+  )
+
+  expect_equal(SummarizedExperiment::assays(sd_table(dense, "patches")),
+               SummarizedExperiment::assays(sd_table(sparse, "patches")))
+  residuals <- SummarizedExperiment::assay(sd_table(dense), "residuals")
+  expect_identical(dimnames(residuals), dimnames(sce))
+  expect_equal(residuals,
+               SummarizedExperiment::assay(sd_table(sparse), "residuals"))
+})
+
 test_that("patchDE.sd gives the same results in parallel", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
 

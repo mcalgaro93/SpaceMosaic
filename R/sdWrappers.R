@@ -686,8 +686,8 @@ getPatches.sd <- function(sd, X, npatches,
 #' @param tot Optional character string naming a column in
 #'   \code{colData(tables(sd)[[table]])} that holds per-cell total counts. Required when
 #'   \code{pearson = TRUE}; ignored otherwise. Default NULL.
-#' @param return_residuals Logical; if TRUE, the cells-by-genes residual matrix
-#'   produced by \code{patchDE()} is transposed to genes-by-cells and stored
+#' @param return_residuals Logical; if TRUE, per-patch residuals are assembled
+#'   directly into a genes-by-cells matrix and stored
 #'   as assay \code{residual_assay} in \code{tables(sd)[[table]]}. Default FALSE.
 #' @param residual_assay Character string naming the assay under which
 #'   residuals are stored in \code{tables(sd)[[table]]} when
@@ -721,9 +721,10 @@ getPatches.sd <- function(sd, X, npatches,
 #'   }
 #'
 #' @details
-#' The expression matrix is extracted from \code{assay(tables(sd)[[table]], assay)} and
-#' transposed from genes-by-cells to cells-by-genes before being passed to
-#' \code{patchDE()}. Predictor variables are taken from
+#' The expression matrix from \code{assay(tables(sd)[[table]], assay)} stays
+#' genes-by-cells. A shared engine with \code{patchDE()} subsets one patch at a
+#' time and transposes only that slice for the DE backend. \code{BPPARAM}
+#' controls patch-level parallelization. Predictor variables are taken from
 #' \code{colData(tables(sd)[[table]])}, and patch assignments from
 #' \code{colData(tables(sd)[[table]])[[patch_column]]}.
 #'
@@ -833,8 +834,8 @@ patchDE.sd <- function(
 
     patch_sce <- spatialdataR::table(sd, patch_table)
 
-    # Expression matrix: genes x cells -> cells x genes
-    y <- t(SummarizedExperiment::assay(sce, assay))
+    # Keep genes x cells; the shared engine transposes individual patches.
+    y <- SummarizedExperiment::assay(sce, assay)
 
     df <- SummarizedExperiment::colData(
         sce
@@ -853,8 +854,8 @@ patchDE.sd <- function(
         tot <- SummarizedExperiment::colData(sce)[[tot]]
     }
 
-    # Run patchDE
-    de_res <- patchDE(
+    # Run the same engine as patchDE, preserving the assay layout.
+    de_res <- .patchDE(
         y,
         df,
         SummarizedExperiment::colData(sce)[[patch_column]],
@@ -864,12 +865,13 @@ patchDE.sd <- function(
         resid_mse = resid_mse,
         return_residuals = return_residuals,
         verbose = verbose,
-        BPPARAM = BPPARAM
+        BPPARAM = BPPARAM,
+        cells_in_rows = FALSE
     )
 
     # patchDE() wraps its output when residuals are requested
     if (return_residuals) {
-        SummarizedExperiment::assay(sce, residual_assay) <- t(de_res$residuals)
+        SummarizedExperiment::assay(sce, residual_assay) <- de_res$residuals
         sd <- .sdSetTable(sd, table, sce)
         de_res <- de_res$de
     }

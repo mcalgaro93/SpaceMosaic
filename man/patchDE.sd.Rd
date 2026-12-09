@@ -53,8 +53,8 @@ mean-variance trend. Default FALSE.}
 residual mean squared errors, which are carried through in the \code{de}
 element. Default FALSE.}
 
-\item{return_residuals}{Logical; if TRUE, the cells-by-genes residual matrix
-produced by \code{patchDE()} is transposed to genes-by-cells and stored
+\item{return_residuals}{Logical; if TRUE, per-patch residuals are assembled
+directly into a genes-by-cells matrix and stored
 as assay \code{residual_assay} in \code{tables(sd)[[table]]}. Default FALSE.}
 
 \item{residual_assay}{Character string naming the assay under which
@@ -102,9 +102,10 @@ in \code{tables(sd)[[table]]} and stores the results in the patch table
 created by \code{getPatches.sd()}.
 }
 \details{
-The expression matrix is extracted from \code{assay(tables(sd)[[table]], assay)} and
-transposed from genes-by-cells to cells-by-genes before being passed to
-\code{patchDE()}. Predictor variables are taken from
+The expression matrix from \code{assay(tables(sd)[[table]], assay)} stays
+genes-by-cells. A shared engine with \code{patchDE()} subsets one patch at a
+time and transposes only that slice for the DE backend. \code{BPPARAM}
+controls patch-level parallelization. Predictor variables are taken from
 \code{colData(tables(sd)[[table]])}, and patch assignments from
 \code{colData(tables(sd)[[table]])[[patch_column]]}.
 
