@@ -176,36 +176,91 @@
     y
 }
 
-# Rebuild the patch table `y` with one row per gene in `genes`, dropping the
-# results of patchDE.sd(), patchMetaAnalysis.sd() and getMoranGlobal.sd() (assays,
-# the "W" reducedDim, `moran_` colData columns and their metadata) while
-# keeping those of getPatches.sd().
-.patchTableReset <- function(y, genes) {
-    cd <- SummarizedExperiment::colData(y)
-    out <- SingleCellExperiment::SingleCellExperiment(
-        rowData = S4Vectors::DataFrame(row.names = genes),
-        colData = cd[, !startsWith(names(cd), "moran_"), drop = FALSE]
-    )
-    rd <- SingleCellExperiment::reducedDims(y)
-    SingleCellExperiment::reducedDims(out) <- rd[names(rd) != "W"]
-    md <- S4Vectors::metadata(y)
-    md$SpaceMosaic[c("patchDE", "subgroups_summary", "getMoranGlobal")] <- NULL
-    S4Vectors::metadata(out) <- md
-    .sdAnnotate(out, spatialdataR::region(y), spatialdataR::instance_key(y),
-                spatialdataR::instances(y))
+# Results tables ---------------------------------------------------------------
+#
+# patchDE.sd(), patchMetaAnalysis.sd() and getMoranGlobal.sd() each store
+# their results in a table of their own (by default "patches_de",
+# "patches_meta" and "patches_moran"), with one row per gene and one column
+# per patch. Like the patch table created by getPatches.sd() ("patches"),
+# which keeps the patch-level information, they annotate the patch polygons,
+# so every table has the same columns and instance IDs. Rerunning one
+# analysis replaces only its own table. patchResults() reads them back.
+
+# Default names of the results tables, by analysis.
+.resultTableDefaults <- c(patchDE = "patches_de",
+                          patchMetaAnalysis = "patches_meta",
+                          getMoranGlobal = "patches_moran")
+
+# Check that `x`, the name of a table to write, is a single non-empty string
+# that differs from the names in `not` (the tables the caller reads).
+.checkTableName <- function(x, arg, not = character()) {
+    if (!is.character(x) || length(x) != 1L || is.na(x) || !nzchar(x)) {
+        stop("`", arg, "` must be a single non-empty character string.")
+    }
+    if (x %in% not) {
+        stop("`", arg, "` ('", x, "') must differ from the tables it is ",
+             "computed from (", paste0("'", not, "'", collapse = ", "), ").")
+    }
+    invisible(x)
 }
 
-# Store the genes x patches matrices in `mats` as assays of the patch table
+# Fail with an informative message unless `sd` has a table `name`, which
+# `what` describes; `hint` says how to create it.
+.checkTableExists <- function(sd, name, what, hint) {
+    if (!name %in% spatialdataR::tableNames(sd)) {
+        stop("`sd` has no ", what, " '", name, "'; ", hint, ".")
+    }
+    invisible(name)
+}
+
+# New results table with one row per gene in `genes` and the columns of the
+# table `like` (a patch or results table), annotating the same patch polygons
+# with the same instance IDs.
+.patchResultTable <- function(like, genes) {
+    y <- SingleCellExperiment::SingleCellExperiment(
+        rowData = S4Vectors::DataFrame(row.names = genes),
+        colData = S4Vectors::DataFrame(row.names = colnames(like))
+    )
+    .sdAnnotate(y, spatialdataR::region(like),
+                spatialdataR::instance_key(like),
+                spatialdataR::instances(like))
+}
+
+# Store the results table `y`, built by .patchResultTable() from a table of
+# `sd`. It has the instances of that table, whose polygons spatialdataR has
+# already matched to them, so there is nothing to drop from the polygons.
+.sdSetResultTable <- function(sd, name, y) {
+    .sdSetTable(sd, name, y, sync = FALSE)
+}
+
+# Remove the tables `drop` from `sd`, saying why. They are removed from the
+# slot directly: spatialdataR's `table<-` would also resync the geometries.
+.sdDropTables <- function(sd, drop, reason) {
+    if (length(drop) == 0) return(sd)
+    message("Removing table(s) ", paste0("'", drop, "'", collapse = ", "),
+            ", ", reason, ".")
+    tabs <- methods::slot(sd, "tables")
+    tabs[drop] <- NULL
+    methods::slot(sd, "tables") <- tabs
+    sd
+}
+
+# Names of the tables of `sd` whose SpaceMosaic metadata entry `type` has
+# field `field` equal to `value`, e.g. the meta-analysis tables computed
+# from a given DE table.
+.sdTablesFrom <- function(sd, type, field, value) {
+    nms <- spatialdataR::tableNames(sd)
+    nms[vapply(nms, function(t) {
+        info <- S4Vectors::metadata(spatialdataR::table(sd, t))$SpaceMosaic[[type]]
+        identical(info[[field]], value)
+    }, logical(1))]
+}
+
+# Store the genes x patches matrices in `mats` as assays of the results table
 # `y`, matched to its rows and columns by name. Entries of `y` without a
 # match are NA; genes and patches of `mats` missing from `y` are dropped
-# with a warning. Existing assays whose names start with `drop_prefix` are
-# removed first.
-.patchTableAssays <- function(y, mats, drop_prefix = NULL) {
-    if (!is.null(drop_prefix)) {
-        keep <- !startsWith(as.character(SummarizedExperiment::assayNames(y)),
-                            drop_prefix)
-        SummarizedExperiment::assays(y) <- SummarizedExperiment::assays(y)[keep]
-    }
+# with a warning.
+.patchTableAssays <- function(y, mats) {
     dropped_genes <- unique(unlist(lapply(mats, function(m)
         setdiff(rownames(m), rownames(y)))))
     dropped_patches <- unique(unlist(lapply(mats, function(m)
@@ -218,7 +273,7 @@
     }
     if (length(dropped_patches) > 0) {
         warning(length(dropped_patches), " patch(es) are not columns of the ",
-                "patch table and were dropped: ",
+                "patch table and were dropped from the results: ",
                 paste(dropped_patches, collapse = ", "))
     }
     for (nm in names(mats)) {
@@ -489,6 +544,9 @@ addSubset.sd <- function(sd, value, table, shape) {
 #'           `getPatchDiagnostics()`.
 #'       }
 #'   }
+#'   Other tables annotating `shapes(sd)[[patch_shape]]`, such as the results
+#'   tables of [patchDE.sd()], [patchMetaAnalysis.sd()] and
+#'   [getMoranGlobal.sd()] for earlier patches, are removed with a message.
 #'
 #' @seealso [getPatches()], [getPatchDiagnostics()], [getPatchPolys()],
 #'   [getPatches.spe()]
@@ -618,6 +676,14 @@ getPatches.sd <- function(sd, X, npatches,
     # so the table can be stored below without re-syncing the polygons.
     polys_sf <- .patchPolysToSf(polys)
     polys_sf <- polys_sf[order(as.integer(as.character(polys_sf$patch))), ]
+    # Results tables of earlier patches annotate the polygons replaced below
+    # and no longer match the new patches.
+    tabs <- spatialdataR::tableNames(sd)
+    stale <- tabs[vapply(tabs, function(t) t != patch_table &&
+        patch_shape %in% spatialdataR::region(spatialdataR::table(sd, t)),
+        logical(1))]
+    sd <- .sdDropTables(sd, stale, paste0(
+        "which held results for the earlier patches in '", patch_shape, "'"))
     spatialdataR::shape(sd, patch_shape) <-
         .sdShape(polys_sf, instance_key = "patch")
 
@@ -670,8 +736,9 @@ getPatches.sd <- function(sd, X, npatches,
 #' Run patch-level differential expression on a SpatialData object
 #'
 #' Runs \code{patchDE()} on the expression data and patch assignments stored
-#' in \code{tables(sd)[[table]]} and stores the results in the patch table
-#' created by \code{getPatches.sd()}.
+#' in \code{tables(sd)[[table]]} and stores the results in a new table,
+#' \code{tables(sd)[[de_table]]}, with one row per gene and one column per
+#' patch of the patch table created by \code{getPatches.sd()}.
 #'
 #' @param sd A \code{SpatialData} object. \code{tables(sd)[[table]]} must contain the
 #'   requested expression assay and patch assignments in its \code{colData}.
@@ -694,27 +761,31 @@ getPatches.sd <- function(sd, X, npatches,
 #'   \code{return_residuals = TRUE}. Matches the default \code{assay_name}
 #'   expected by \code{\link{getMoranGlobal.sd}}. Default \code{"residuals"}.
 #' @param patch_table Name of the patch table of \code{sd} created by
-#'   \code{getPatches.sd()}, where results are stored. Default
-#'   \code{"patches"}.
+#'   \code{getPatches.sd()}, whose patches (columns) the results table gets.
+#'   Default \code{"patches"}.
+#' @param de_table Name of the table where results are stored. Default
+#'   \code{"patches_de"}. An existing table of the same name is replaced.
 #' @inheritParams embedCellNeighborhoods.sd
 #' @inheritParams patchDE.spe
 #'
 #' @return The input \code{sd}, with results attached:
 #'   \itemize{
-#'     \item \code{tables(sd)[[patch_table]]} is rebuilt with one row per gene,
-#'       and every earlier result of \code{patchDE.sd()},
-#'       \code{patchMetaAnalysis.sd()} and \code{getMoranGlobal.sd()} is removed
-#'       from it. The results of \code{getPatches.sd()} are kept. For each
-#'       predictor \code{<p>} of \code{patchDE()} (one per entry of
-#'       \code{predictor_cols}, or per model-matrix column for factors) it
-#'       gains the genes-by-patches assays \code{est_<p>}, \code{se_<p>} and
-#'       \code{pval_<p>}, in that order, plus \code{resid_mse} when
-#'       \code{resid_mse = TRUE}. Patches without a fit, such as those
-#'       whose cells were all set to \code{NA}, get \code{NA}.
-#'       \code{metadata(tables(sd)[[patch_table]])$SpaceMosaic$patchDE}
-#'       records the cell table used, the predictors, and the fitted patches
-#'       in the order \code{patchDE()} produced, for
-#'       \code{patchMetaAnalysis.sd()}.
+#'     \item \code{tables(sd)[[de_table]]}: a \code{SingleCellExperiment}
+#'       with one row per gene and the columns (patches) of
+#'       \code{tables(sd)[[patch_table]]}, annotating the same patch
+#'       polygons. For each predictor \code{<p>} of \code{patchDE()} (one per
+#'       entry of \code{predictor_cols}, or per model-matrix column for
+#'       factors) it has the genes-by-patches assays \code{est_<p>},
+#'       \code{se_<p>} and \code{pval_<p>}, in that order, plus
+#'       \code{resid_mse} when \code{resid_mse = TRUE}. Patches without a
+#'       fit, such as those whose cells were all set to \code{NA}, get
+#'       \code{NA}. \code{metadata()$SpaceMosaic$patchDE} records the cell
+#'       and patch tables used, the predictors, and the fitted patches in the
+#'       order \code{patchDE()} produced, for \code{patchMetaAnalysis.sd()}.
+#'       Use \code{\link{patchResults}} to extract the results.
+#'     \item Meta-analysis tables computed from an earlier
+#'       \code{tables(sd)[[de_table]]} by \code{patchMetaAnalysis.sd()} no
+#'       longer match it and are removed with a message.
 #'     \item \code{assay(tables(sd)[[table]], residual_assay)}: if
 #'       \code{return_residuals = TRUE}, the residual matrix from
 #'       \code{patchDE()} (genes by cells).
@@ -730,7 +801,9 @@ getPatches.sd <- function(sd, X, npatches,
 #'
 #' Differential expression is run on every non-missing patch. Results are
 #' matched to the columns of the patch table by patch ID; fitted patches that
-#' are not columns of the patch table are dropped with a warning.
+#' are not columns of the patch table are dropped with a warning. Use
+#' different \code{de_table} names to keep the results of several models side
+#' by side.
 #'
 #' \code{patchDE()} returns one residual matrix per fit, not one per
 #' predictor, so cells with a missing patch assignment (and therefore no fit)
@@ -756,9 +829,10 @@ getPatches.sd <- function(sd, X, npatches,
 #' sd <- patchDE.sd(sd,
 #'   predictor_cols = "distance_to_fibroblast"
 #' )
-#' patches <- table(sd, "patches")
-#' assayNames(patches)
-#' assay(patches, "pval_distance_to_fibroblast")[1:5, 1:5]
+#' de <- table(sd, "patches_de")
+#' assayNames(de)
+#' assay(de, "pval_distance_to_fibroblast")[1:5, 1:5]
+#' head(patchResults(sd))
 #'
 #' @export
 patchDE.sd <- function(
@@ -774,6 +848,7 @@ patchDE.sd <- function(
     residual_assay = "residuals",
     table = 1,
     patch_table = "patches",
+    de_table = "patches_de",
     verbose = TRUE,
     BPPARAM = BiocParallel::SerialParam()
 ) {
@@ -785,6 +860,7 @@ patchDE.sd <- function(
     sce <- spatialdataR::table(sd, table)
     # Stored in the metadata, so keep the name rather than an index.
     if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
+    .checkTableName(de_table, "de_table", not = c(table, patch_table))
     # Storing the table below can make spatialdataR drop more geometries
     # from a shapes element it has already partly dropped (see .sdCoords()),
     # so first check that every cell has a geometry.
@@ -894,22 +970,31 @@ patchDE.sd <- function(
         mats$resid_mse <- de_res$resid_mse
     }
 
-    patch_sce <- .patchTableReset(patch_sce, rownames(ests))
-    patch_sce <- .patchTableAssays(patch_sce, mats)
-    S4Vectors::metadata(patch_sce)$SpaceMosaic$patchDE <- list(
+    y <- .patchResultTable(patch_sce, rownames(ests))
+    y <- .patchTableAssays(y, mats)
+    S4Vectors::metadata(y)$SpaceMosaic$patchDE <- list(
         table = table,
+        patch_table = patch_table,
         predictors = predictors,
         patches = colnames(ests)
     )
-    .sdSetTable(sd, patch_table, patch_sce)
+
+    # Meta-analyses of the results this run replaces no longer match them.
+    if (de_table %in% spatialdataR::tableNames(sd)) {
+        sd <- .sdDropTables(
+            sd, .sdTablesFrom(sd, "patchMetaAnalysis", "de_table", de_table),
+            paste0("computed from the earlier results in '", de_table, "'"))
+    }
+    .sdSetResultTable(sd, de_table, y)
 }
 
 #' Meta-analyse patch-level differential expression across an embedding
 #'
-#' Takes the results of \code{patchDE.sd()} from the patch table, derives
-#' patch-level attributes from a reduced-dimension embedding stored in
+#' Takes the results of \code{patchDE.sd()} from \code{tables(sd)[[de_table]]},
+#' derives patch-level attributes from a reduced-dimension embedding stored in
 #' \code{tables(sd)[[table]]}, runs \code{patchMetaAnalysis()} to combine the
-#' per-patch fits, and stores the results in the patch table.
+#' per-patch fits, and stores the results in a new table,
+#' \code{tables(sd)[[meta_table]]}, with the same genes and patches.
 #'
 #' @param sd A \code{SpatialData} object on which \code{patchDE.sd()} has
 #'   been run.
@@ -923,31 +1008,39 @@ patchDE.sd <- function(
 #'   \code{colData(tables(sd)[[table]])} columns passed to \code{summarizeSubgroups()}
 #'   as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 #'   Default NULL.
-#' @param table Name or index of the table in \code{tables(sd)} to use.
-#'   Default \code{NULL} uses the table \code{patchDE.sd()} was run on.
-#' @param patch_table Name of the patch table of \code{sd} holding the
-#'   results of \code{patchDE.sd()}, where results are stored. Default
-#'   \code{"patches"}.
+#' @param table Name or index of the cell table in \code{tables(sd)} to use.
+#'   Default \code{NULL} uses the table \code{patchDE.sd()} was run on, as
+#'   recorded in \code{tables(sd)[[de_table]]}.
+#' @param de_table Name of the table holding the results of
+#'   \code{patchDE.sd()}. Default \code{"patches_de"}.
+#' @param meta_table Name of the table where results are stored. Default
+#'   \code{"patches_meta"}. An existing table of the same name is replaced.
 #' @inheritParams patchMetaAnalysis.spe
 #'
-#' @return The input \code{sd}, with results attached to
-#'   \code{tables(sd)[[patch_table]]}. Earlier results of
-#'   \code{patchMetaAnalysis.sd()} are replaced.
+#' @return The input \code{sd}, with \code{tables(sd)[[meta_table]]}: a
+#'   \code{SingleCellExperiment} with the genes (rows) and patches (columns)
+#'   of \code{tables(sd)[[de_table]]}, annotating the same patch polygons. It
+#'   holds:
 #'   \itemize{
-#'     \item For each predictor \code{<p>}, the genes-by-patches assays
-#'       \code{meta_est_<p>}, \code{meta_se_<p>} and \code{meta_pval_<p>},
-#'       and \code{meta_subgroups_<p>} where the backend produced it, as
-#'       returned by \code{patchMetaAnalysis()}.
+#'     \item for each predictor \code{<p>}, the genes-by-patches assays
+#'       \code{est_<p>}, \code{se_<p>} and \code{pval_<p>}, and
+#'       \code{subgroups_<p>} where the backend produced it, as returned by
+#'       \code{patchMetaAnalysis()};
 #'     \item \code{reducedDim(, "W")}: the patches-by-attributes matrix from
-#'       \code{getPatchAttributes()}. Patches without cells get \code{NA}.
+#'       \code{getPatchAttributes()}. Patches without cells get \code{NA};
+#'     \item \code{metadata()$SpaceMosaic$patchMetaAnalysis}: the cell table,
+#'       DE table, embedding and predictors used;
 #'     \item \code{metadata()$SpaceMosaic$subgroups_summary}: the output of
 #'       \code{summarizeSubgroups()}, if \code{summarize_subgroups = TRUE}.
 #'   }
+#'   Use \code{\link{patchResults}} with \code{type = "patchMetaAnalysis"} to
+#'   extract the results. Rerunning \code{patchDE.sd()} with the same
+#'   \code{de_table} removes this table, which no longer matches it.
 #'
 #' @details
 #' The per-patch fits are read from the \code{est_<p>}, \code{se_<p>} and
-#' \code{pval_<p>} assays of the patch table, restricted to the patches
-#' \code{patchDE()} fitted, in the order it produced. Patch attributes are
+#' \code{pval_<p>} assays of \code{tables(sd)[[de_table]]}, restricted to the
+#' patches \code{patchDE()} fitted, in the order it produced. Patch attributes are
 #' computed from \code{colData(tables(sd)[[table]])[[patch_column]]}; the
 #' patches represented there and those fitted by \code{patchDE.sd()} must be
 #' the same set; their order need not agree.
@@ -976,8 +1069,9 @@ patchDE.sd <- function(
 #'   predictor_cols = "distance_to_fibroblast"
 #' )
 #' sd <- patchMetaAnalysis.sd(sd, embedding_name = "Z")
-#' patches <- table(sd, "patches")
-#' assay(patches, "meta_pval_distance_to_fibroblast")[1:5, 1:5]
+#' meta <- table(sd, "patches_meta")
+#' assay(meta, "pval_distance_to_fibroblast")[1:5, 1:5]
+#' head(patchResults(sd, type = "patchMetaAnalysis"))
 #'
 #' @export
 patchMetaAnalysis.sd <- function(
@@ -987,21 +1081,31 @@ patchMetaAnalysis.sd <- function(
     summarize_subgroups = FALSE,
     cellmeta_cols = NULL,
     table = NULL,
-    patch_table = "patches"
+    de_table = "patches_de",
+    meta_table = "patches_meta"
 ) {
 
     .require_spatialdataR()
     .check_sd(sd)
-    patch_sce <- spatialdataR::table(sd, patch_table)
-    de_info <- S4Vectors::metadata(patch_sce)$SpaceMosaic$patchDE
+    .checkTableExists(sd, de_table, "DE results table",
+                      "run patchDE.sd() first or set `de_table`")
+    de_sce <- spatialdataR::table(sd, de_table)
+    de_info <- S4Vectors::metadata(de_sce)$SpaceMosaic$patchDE
     if (is.null(de_info)) {
-        stop("No patchDE.sd() results found in tables(sd)[[patch_table]]; ",
-             "run patchDE.sd() first.")
+        stop("Table '", de_table, "' holds no patchDE.sd() results; run ",
+             "patchDE.sd() first or set `de_table`.")
     }
     if (is.null(table)) {
         table <- de_info$table
+        .checkTableExists(sd, table, "cell table",
+                          paste0("it was used by patchDE.sd() for '", de_table,
+                                 "'; set `table` if it was renamed"))
     }
     sce <- spatialdataR::table(sd, table)
+    # Stored in the metadata, so keep the name rather than an index.
+    if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
+    .checkTableName(meta_table, "meta_table",
+                    not = c(table, de_info$patch_table, de_table))
 
     if (!patch_column %in%
         colnames(SummarizedExperiment::colData(sce))) {
@@ -1021,11 +1125,11 @@ patchMetaAnalysis.sd <- function(
 
     # Rebuild the patchDE() output from the assays, with the fitted patches
     # in the order patchDE() produced.
-    fitted <- de_info$patches[de_info$patches %in% colnames(patch_sce)]
+    fitted <- de_info$patches[de_info$patches %in% colnames(de_sce)]
     de_res <- lapply(stats::setNames(nm = de_info$predictors), function(p) {
         stat <- function(prefix) {
             SummarizedExperiment::assay(
-                patch_sce, paste0(prefix, "_", p)
+                de_sce, paste0(prefix, "_", p)
             )[, fitted, drop = FALSE]
         }
         list(pvals = stat("pval"), ests = stat("est"), ses = stat("se"))
@@ -1051,23 +1155,24 @@ patchMetaAnalysis.sd <- function(
         W
     )
 
-    # One assay per statistic and predictor, replacing earlier ones.
+    # One assay per statistic and predictor, named as in the DE table.
     stats <- c(ests = "est", ses = "se", pvals = "pval")
     mats <- list()
     for (predictor in names(de_res_meta)) {
         for (stat in names(de_res_meta[[predictor]])) {
             prefix <- if (stat %in% names(stats)) stats[[stat]] else stat
-            mats[[paste0("meta_", prefix, "_", predictor)]] <-
+            mats[[paste0(prefix, "_", predictor)]] <-
                 de_res_meta[[predictor]][[stat]]
         }
     }
-    patch_sce <- .patchTableAssays(patch_sce, mats, drop_prefix = "meta_")
+    y <- .patchResultTable(de_sce, rownames(de_sce))
+    y <- .patchTableAssays(y, mats)
 
-    W_full <- matrix(NA_real_, ncol(patch_sce), ncol(W),
-                     dimnames = list(colnames(patch_sce), colnames(W)))
-    i <- match(rownames(W), colnames(patch_sce))
+    W_full <- matrix(NA_real_, ncol(y), ncol(W),
+                     dimnames = list(colnames(y), colnames(W)))
+    i <- match(rownames(W), colnames(y))
     W_full[i[!is.na(i)], ] <- W[!is.na(i), , drop = FALSE]
-    SingleCellExperiment::reducedDim(patch_sce, "W") <- W_full
+    SingleCellExperiment::reducedDim(y, "W") <- W_full
 
     subgroups_summary <- NULL
     if (summarize_subgroups) {
@@ -1096,10 +1201,15 @@ patchMetaAnalysis.sd <- function(
             )[, cellmeta_cols, drop = FALSE]
         )
     }
-    S4Vectors::metadata(patch_sce)$SpaceMosaic$subgroups_summary <-
-        subgroups_summary
+    S4Vectors::metadata(y)$SpaceMosaic$patchMetaAnalysis <- list(
+        table = table,
+        de_table = de_table,
+        embedding_name = embedding_name,
+        predictors = names(de_res_meta)
+    )
+    S4Vectors::metadata(y)$SpaceMosaic$subgroups_summary <- subgroups_summary
 
-    .sdSetTable(sd, patch_table, patch_sce)
+    .sdSetResultTable(sd, meta_table, y)
 }
 
 #' Calculate global Moran's I for a SpatialData object
@@ -1107,8 +1217,9 @@ patchMetaAnalysis.sd <- function(
 #' getMoranGlobal() method for \code{SpatialData} objects. Extracts residuals
 #' from the specified assay of \code{tables(sd)[[table]]} and spatial
 #' coordinates from the shapes or labels element it annotates, dispatches to
-#' [getMoranGlobal()], and stores the results in the patch table created by
-#' \code{getPatches.sd()}.
+#' [getMoranGlobal()], and stores the results in a new table,
+#' \code{tables(sd)[[moran_table]]}, with one row per tested gene and one
+#' column per patch of the patch table created by \code{getPatches.sd()}.
 #'
 #' @param sd A \code{SpatialData} object.
 #' @param assay_name Character; name of the assay in \code{tables(sd)[[table]]}
@@ -1122,29 +1233,35 @@ patchMetaAnalysis.sd <- function(
 #'   `inference_method = "ols"`; otherwise must be NULL. An empty character
 #'   vector specifies an intercept-only model.
 #' @param patch_table Name of the patch table of `sd` created by
-#'   `getPatches.sd()`, where results are stored. Default `"patches"`.
+#'   `getPatches.sd()`, whose patches (columns) the results table gets.
+#'   Default `"patches"`.
+#' @param moran_table Name of the table where results are stored. Default
+#'   `"patches_moran"`. An existing table of the same name is replaced.
 #' @inheritParams embedCellNeighborhoods.sd
 #' @inheritParams getMoranGlobal.spe
 #' @inherit getMoranGlobal details
-#' @return The input `sd`, with the results of `getMoranGlobal()` attached to
-#'   `tables(sd)[[patch_table]]`, replacing earlier ones:
+#' @return The input `sd`, with `tables(sd)[[moran_table]]`: a
+#'   `SingleCellExperiment` with one row per tested gene and the columns
+#'   (patches) of `tables(sd)[[patch_table]]`, annotating the same patch
+#'   polygons. It holds:
 #'   \itemize{
-#'     \item the genes-by-patches assays `moran_observed`, `moran_expected`,
-#'       `moran_variance`, `moran_p_value`, `moran_p_adjusted` (observed
-#'       Moran's I, its null expectation and variance, raw and adjusted
-#'       p-values) and `moran_status`. A status of `"ok"` indicates a
-#'       completed calculation; non-testable inputs such as constant or
-#'       non-finite residuals have missing statistics and an explanatory
-#'       status. The variance is `NA` unless `inference_method = "ols"`, and
-#'       p-values are `NA` in descriptive mode (`n_permutations = 0` without
-#'       OLS). Genes or patches that were not tested are `NA`.
-#'     \item the `colData` columns `moran_n_cells` and `moran_effective_k`:
-#'       the number of cells and the number of neighbors used per patch.
-#'     \item `metadata()$SpaceMosaic$getMoranGlobal`: the cell table and
-#'       assay used and the graph, inference and adjustment settings.
+#'     \item the genes-by-patches assays `observed`, `expected`, `variance`,
+#'       `p_value`, `p_adjusted` (observed Moran's I, its null expectation
+#'       and variance, raw and adjusted p-values) and `status`. A status of
+#'       `"ok"` indicates a completed calculation; non-testable inputs such
+#'       as constant or non-finite residuals have missing statistics and an
+#'       explanatory status. The variance is `NA` unless
+#'       `inference_method = "ols"`, and p-values are `NA` in descriptive
+#'       mode (`n_permutations = 0` without OLS). Patches that were not
+#'       tested are `NA`.
+#'     \item the `colData` columns `n_cells` and `effective_k`: the number of
+#'       cells and the number of neighbors used per patch.
+#'     \item `metadata()$SpaceMosaic$getMoranGlobal`: the cell and patch
+#'       tables and assay used and the graph, inference and adjustment
+#'       settings.
 #'   }
-#'   If the patch table has no rows yet (`patchDE.sd()` has not been run),
-#'   it is given one row per tested gene.
+#'   Use [patchResults()] with `type = "getMoranGlobal"` to extract the
+#'   results.
 #'
 #' @seealso [getMoranGlobal()], [getMoranGlobal.spe()]
 #'
@@ -1167,8 +1284,9 @@ patchMetaAnalysis.sd <- function(
 #' )
 #' sd <- getMoranGlobal.sd(sd,
 #'   inference_method = "ols", predictor_cols = "distance_to_fibroblast")
-#' patches <- table(sd, "patches")
-#' assay(patches, "moran_p_adjusted")[1:5, 1:5]
+#' moran <- table(sd, "patches_moran")
+#' assay(moran, "p_adjusted")[1:5, 1:5]
+#' head(patchResults(sd, type = "getMoranGlobal"))
 #' @export
 getMoranGlobal.sd <- function(sd, assay_name = "residuals",
                               patch_column = "patch", k = 10L,
@@ -1180,13 +1298,15 @@ getMoranGlobal.sd <- function(sd, assay_name = "residuals",
                               verbose = TRUE, predictor_cols = NULL,
                               BPPARAM = BiocParallel::SerialParam(),
                               table = 1,
-                              patch_table = "patches") {
+                              patch_table = "patches",
+                              moran_table = "patches_moran") {
 
     .require_spatialdataR()
     .check_sd(sd)
     sce <- spatialdataR::table(sd, table)
     # Stored in the metadata, so keep the name rather than an index.
     if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
+    .checkTableName(moran_table, "moran_table", not = c(table, patch_table))
     inference_method <- match.arg(inference_method)
     alternative <- match.arg(alternative)
     adjustment_scope <- match.arg(adjustment_scope)
@@ -1235,10 +1355,6 @@ getMoranGlobal.sd <- function(sd, assay_name = "residuals",
                           verbose = verbose, df = df,
                           BPPARAM = BPPARAM)
 
-    if (nrow(patch_sce) == 0) {
-        patch_sce <- .patchTableReset(patch_sce, unique(res$gene))
-    }
-
     # Long results (one row per gene and patch) -> genes x patches matrices
     genes <- unique(res$gene)
     patches <- unique(res$patch)
@@ -1250,18 +1366,20 @@ getMoranGlobal.sd <- function(sd, assay_name = "residuals",
                     dimnames = list(genes, patches))
         storage.mode(m) <- storage.mode(res[[stat]])
         m[idx] <- res[[stat]]
-        mats[[paste0("moran_", stat)]] <- m
+        mats[[stat]] <- m
     }
-    patch_sce <- .patchTableAssays(patch_sce, mats, drop_prefix = "moran_")
+    y <- .patchResultTable(patch_sce, genes)
+    y <- .patchTableAssays(y, mats)
 
     # Per-patch values
     first <- res[!duplicated(res$patch), , drop = FALSE]
-    i <- match(colnames(patch_sce), first$patch)
-    patch_sce$moran_n_cells <- first$n_cells[i]
-    patch_sce$moran_effective_k <- first$effective_k[i]
+    i <- match(colnames(y), first$patch)
+    y$n_cells <- first$n_cells[i]
+    y$effective_k <- first$effective_k[i]
 
-    S4Vectors::metadata(patch_sce)$SpaceMosaic$getMoranGlobal <- list(
+    S4Vectors::metadata(y)$SpaceMosaic$getMoranGlobal <- list(
         table = table,
+        patch_table = patch_table,
         assay_name = assay_name,
         k = k,
         inference_method = inference_method,
@@ -1271,7 +1389,7 @@ getMoranGlobal.sd <- function(sd, assay_name = "residuals",
         p_adjust_method = p_adjust_method,
         adjustment_scope = adjustment_scope
     )
-    .sdSetTable(sd, patch_table, patch_sce)
+    .sdSetResultTable(sd, moran_table, y)
 }
 
 #' Calculate local Moran diagnostics for a SpatialData object

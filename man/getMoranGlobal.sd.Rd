@@ -18,7 +18,8 @@ getMoranGlobal.sd(
   predictor_cols = NULL,
   BPPARAM = BiocParallel::SerialParam(),
   table = 1,
-  patch_table = "patches"
+  patch_table = "patches",
+  moran_table = "patches_moran"
 )
 }
 \arguments{
@@ -76,35 +77,43 @@ control the BiocParallel random streams.}
 Default \code{1} (the first table).}
 
 \item{patch_table}{Name of the patch table of \code{sd} created by
-\code{getPatches.sd()}, where results are stored. Default \code{"patches"}.}
+\code{getPatches.sd()}, whose patches (columns) the results table gets.
+Default \code{"patches"}.}
+
+\item{moran_table}{Name of the table where results are stored. Default
+\code{"patches_moran"}. An existing table of the same name is replaced.}
 }
 \value{
-The input \code{sd}, with the results of \code{getMoranGlobal()} attached to
-\code{tables(sd)[[patch_table]]}, replacing earlier ones:
+The input \code{sd}, with \code{tables(sd)[[moran_table]]}: a
+\code{SingleCellExperiment} with one row per tested gene and the columns
+(patches) of \code{tables(sd)[[patch_table]]}, annotating the same patch
+polygons. It holds:
 \itemize{
-\item the genes-by-patches assays \code{moran_observed}, \code{moran_expected},
-\code{moran_variance}, \code{moran_p_value}, \code{moran_p_adjusted} (observed
-Moran's I, its null expectation and variance, raw and adjusted
-p-values) and \code{moran_status}. A status of \code{"ok"} indicates a
-completed calculation; non-testable inputs such as constant or
-non-finite residuals have missing statistics and an explanatory
-status. The variance is \code{NA} unless \code{inference_method = "ols"}, and
-p-values are \code{NA} in descriptive mode (\code{n_permutations = 0} without
-OLS). Genes or patches that were not tested are \code{NA}.
-\item the \code{colData} columns \code{moran_n_cells} and \code{moran_effective_k}:
-the number of cells and the number of neighbors used per patch.
-\item \code{metadata()$SpaceMosaic$getMoranGlobal}: the cell table and
-assay used and the graph, inference and adjustment settings.
+\item the genes-by-patches assays \code{observed}, \code{expected}, \code{variance},
+\code{p_value}, \code{p_adjusted} (observed Moran's I, its null expectation
+and variance, raw and adjusted p-values) and \code{status}. A status of
+\code{"ok"} indicates a completed calculation; non-testable inputs such
+as constant or non-finite residuals have missing statistics and an
+explanatory status. The variance is \code{NA} unless
+\code{inference_method = "ols"}, and p-values are \code{NA} in descriptive
+mode (\code{n_permutations = 0} without OLS). Patches that were not
+tested are \code{NA}.
+\item the \code{colData} columns \code{n_cells} and \code{effective_k}: the number of
+cells and the number of neighbors used per patch.
+\item \code{metadata()$SpaceMosaic$getMoranGlobal}: the cell and patch
+tables and assay used and the graph, inference and adjustment
+settings.
 }
-If the patch table has no rows yet (\code{patchDE.sd()} has not been run),
-it is given one row per tested gene.
+Use \code{\link[=patchResults]{patchResults()}} with \code{type = "getMoranGlobal"} to extract the
+results.
 }
 \description{
 getMoranGlobal() method for \code{SpatialData} objects. Extracts residuals
 from the specified assay of \code{tables(sd)[[table]]} and spatial
 coordinates from the shapes or labels element it annotates, dispatches to
-\code{\link[=getMoranGlobal]{getMoranGlobal()}}, and stores the results in the patch table created by
-\code{getPatches.sd()}.
+\code{\link[=getMoranGlobal]{getMoranGlobal()}}, and stores the results in a new table,
+\code{tables(sd)[[moran_table]]}, with one row per tested gene and one
+column per patch of the patch table created by \code{getPatches.sd()}.
 }
 \details{
 Moran's I measures whether observations connected in the spatial graph tend
@@ -184,8 +193,9 @@ sd <- patchDE.sd(sd,
 )
 sd <- getMoranGlobal.sd(sd,
   inference_method = "ols", predictor_cols = "distance_to_fibroblast")
-patches <- table(sd, "patches")
-assay(patches, "moran_p_adjusted")[1:5, 1:5]
+moran <- table(sd, "patches_moran")
+assay(moran, "p_adjusted")[1:5, 1:5]
+head(patchResults(sd, type = "getMoranGlobal"))
 \dontshow{\}) # examplesIf}
 }
 \seealso{

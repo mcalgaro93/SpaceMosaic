@@ -11,7 +11,8 @@ patchMetaAnalysis.sd(
   summarize_subgroups = FALSE,
   cellmeta_cols = NULL,
   table = NULL,
-  patch_table = "patches"
+  de_table = "patches_de",
+  meta_table = "patches_meta"
 )
 }
 \arguments{
@@ -35,38 +36,48 @@ list. Default FALSE.}
 as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 Default NULL.}
 
-\item{table}{Name or index of the table in \code{tables(sd)} to use.
-Default \code{NULL} uses the table \code{patchDE.sd()} was run on.}
+\item{table}{Name or index of the cell table in \code{tables(sd)} to use.
+Default \code{NULL} uses the table \code{patchDE.sd()} was run on, as
+recorded in \code{tables(sd)[[de_table]]}.}
 
-\item{patch_table}{Name of the patch table of \code{sd} holding the
-results of \code{patchDE.sd()}, where results are stored. Default
-\code{"patches"}.}
+\item{de_table}{Name of the table holding the results of
+\code{patchDE.sd()}. Default \code{"patches_de"}.}
+
+\item{meta_table}{Name of the table where results are stored. Default
+\code{"patches_meta"}. An existing table of the same name is replaced.}
 }
 \value{
-The input \code{sd}, with results attached to
-\code{tables(sd)[[patch_table]]}. Earlier results of
-\code{patchMetaAnalysis.sd()} are replaced.
+The input \code{sd}, with \code{tables(sd)[[meta_table]]}: a
+\code{SingleCellExperiment} with the genes (rows) and patches (columns)
+of \code{tables(sd)[[de_table]]}, annotating the same patch polygons. It
+holds:
 \itemize{
-\item For each predictor \code{<p>}, the genes-by-patches assays
-\code{meta_est_<p>}, \code{meta_se_<p>} and \code{meta_pval_<p>},
-and \code{meta_subgroups_<p>} where the backend produced it, as
-returned by \code{patchMetaAnalysis()}.
+\item for each predictor \code{<p>}, the genes-by-patches assays
+\code{est_<p>}, \code{se_<p>} and \code{pval_<p>}, and
+\code{subgroups_<p>} where the backend produced it, as returned by
+\code{patchMetaAnalysis()};
 \item \code{reducedDim(, "W")}: the patches-by-attributes matrix from
-\code{getPatchAttributes()}. Patches without cells get \code{NA}.
+\code{getPatchAttributes()}. Patches without cells get \code{NA};
+\item \code{metadata()$SpaceMosaic$patchMetaAnalysis}: the cell table,
+DE table, embedding and predictors used;
 \item \code{metadata()$SpaceMosaic$subgroups_summary}: the output of
 \code{summarizeSubgroups()}, if \code{summarize_subgroups = TRUE}.
 }
+Use \code{\link{patchResults}} with \code{type = "patchMetaAnalysis"} to
+extract the results. Rerunning \code{patchDE.sd()} with the same
+\code{de_table} removes this table, which no longer matches it.
 }
 \description{
-Takes the results of \code{patchDE.sd()} from the patch table, derives
-patch-level attributes from a reduced-dimension embedding stored in
+Takes the results of \code{patchDE.sd()} from \code{tables(sd)[[de_table]]},
+derives patch-level attributes from a reduced-dimension embedding stored in
 \code{tables(sd)[[table]]}, runs \code{patchMetaAnalysis()} to combine the
-per-patch fits, and stores the results in the patch table.
+per-patch fits, and stores the results in a new table,
+\code{tables(sd)[[meta_table]]}, with the same genes and patches.
 }
 \details{
 The per-patch fits are read from the \code{est_<p>}, \code{se_<p>} and
-\code{pval_<p>} assays of the patch table, restricted to the patches
-\code{patchDE()} fitted, in the order it produced. Patch attributes are
+\code{pval_<p>} assays of \code{tables(sd)[[de_table]]}, restricted to the
+patches \code{patchDE()} fitted, in the order it produced. Patch attributes are
 computed from \code{colData(tables(sd)[[table]])[[patch_column]]}; the
 patches represented there and those fitted by \code{patchDE.sd()} must be
 the same set; their order need not agree.
@@ -89,8 +100,9 @@ sd <- patchDE.sd(sd,
   predictor_cols = "distance_to_fibroblast"
 )
 sd <- patchMetaAnalysis.sd(sd, embedding_name = "Z")
-patches <- table(sd, "patches")
-assay(patches, "meta_pval_distance_to_fibroblast")[1:5, 1:5]
+meta <- table(sd, "patches_meta")
+assay(meta, "pval_distance_to_fibroblast")[1:5, 1:5]
+head(patchResults(sd, type = "patchMetaAnalysis"))
 \dontshow{\}) # examplesIf}
 }
 \seealso{

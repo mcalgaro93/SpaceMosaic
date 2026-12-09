@@ -169,6 +169,9 @@ iterations matrix of per-patch sum-of-squares of X;
 \code{getPatchDiagnostics()}.
 }
 }
+Other tables annotating \code{shapes(sd)[[patch_shape]]}, such as the results
+tables of \code{\link[=patchDE.sd]{patchDE.sd()}}, \code{\link[=patchMetaAnalysis.sd]{patchMetaAnalysis.sd()}} and
+\code{\link[=getMoranGlobal.sd]{getMoranGlobal.sd()}} for earlier patches, are removed with a message.
 }
 \description{
 Convenience wrapper for the SpaceMosaic patching workflow on a

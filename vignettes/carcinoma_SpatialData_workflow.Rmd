@@ -51,7 +51,7 @@ and the expression data in separate elements:
   - $X$: column or columns in colData **cells x predictors**;
   - $Z$: an embedding stored in reducedDims **cells x neighborhood features**;
 - $W$: patch-level attributes derived from $Z$ by `patchMetaAnalysis.sd()`
-  (**patches x patch features**), stored as a reducedDim of the patch table.
+  (**patches x patch features**), stored as a reducedDim of its results table.
 
 The `.sd`-suffixed functions used below (`embedCellNeighborhoods.sd()`,
 `getPatches.sd()`, `patchDE.sd()`, `patchMetaAnalysis.sd()`) are `SpatialData`
@@ -61,9 +61,14 @@ spatial coordinates from the shapes element that table annotates.
 All of them attach their results back onto `sd` and return it.
 `getPatches.sd()` stores the patch polygons as a new shapes element,
 `patch_polys`, and creates a patch table, `patches`, that annotates them with
-one column per patch. `patchDE.sd()` and `patchMetaAnalysis.sd()` store their genes x patches
-results as assays of that table,
-and `patchDE.sd()` also adds a `"residuals"` assay to the cell table when
+one column per patch. `patchDE.sd()`, `patchMetaAnalysis.sd()` and
+`getMoranGlobal.sd()` each store their genes x patches results as assays of a
+table of their own (`patches_de`, `patches_meta` and `patches_moran` by
+default), which annotates the same polygons with the same columns. Rerunning
+one analysis replaces only its own table, and different table names keep
+several analyses side by side. `patchResults()` returns the results of any
+of these tables as a long data frame or as a genes x patches matrix.
+`patchDE.sd()` also adds a `"residuals"` assay to the cell table when
 `return_residuals = TRUE`.
 
 # Data and analysis question
@@ -307,13 +312,13 @@ ggplot() +
 # Within-patch differential expression
 
 `patchDE.sd()` wraps `patchDE()` for a `SpatialData` object: it takes the
-assay named by `assay` (genes x cells) from the selected table, transposes it
-internally, builds the predictor data frame from `predictor_cols` in its
-colData, and reads patch assignments from its `patch_column`; cells with a
-missing patch assignment are dropped automatically. The estimates, standard
-errors and p-values are stored as the assays `est_distance`, `se_distance`
-and `pval_distance` (genes x patches) of the `patches` table. Running
-`patchDE.sd()` again replaces them, together with any meta-analysis results.
+assay named by `assay` (genes x cells) from the selected table, builds the
+predictor data frame from `predictor_cols` in its colData, and reads patch
+assignments from its `patch_column`; cells with a missing patch assignment are
+dropped automatically. The estimates, standard errors and p-values are stored
+as the assays `est_distance`, `se_distance` and `pval_distance` (genes x
+patches) of the table `patches_de`. Running `patchDE.sd()` again with the
+same `de_table` replaces it, and removes the meta-analysis computed from it.
 
 For raw counts, `pearson = TRUE` computes Pearson residuals separately within
 each patch and requires `tot` to name a colData column holding per-cell total
@@ -332,6 +337,7 @@ sd <- patchDE.sd(
   pearson = FALSE,
   table = "cancer_cells"
 )
+head(patchResults(sd))
 ```
 
 # Borrowing information across patches ($W$)
@@ -344,9 +350,10 @@ fits produced by `patchDE.sd()`. It uses the same table as `patchDE.sd()`
 unless `table` is given. Set `summarize_subgroups = TRUE` to also summarize
 effects within subgroups of patches, optionally annotated with
 `cellmeta_cols` taken from the colData of the table. The results are stored
-in the `patches` table: the assays `meta_est_distance`, `meta_se_distance`,
-`meta_pval_distance` and `meta_subgroups_distance`, the reducedDim `W`, and
-the subgroup summary in its metadata.
+in the table `patches_meta`, with the same genes and patches as `patches_de`:
+the assays `est_distance`, `se_distance`, `pval_distance` and
+`subgroups_distance`, the reducedDim `W`, and the subgroup summary in its
+metadata.
 
 ```{r patch-meta}
 sd <- patchMetaAnalysis.sd(
@@ -354,8 +361,9 @@ sd <- patchMetaAnalysis.sd(
   summarize_subgroups = TRUE,
   cellmeta_cols = "distance"
 )
-patches <- table(sd, "patches")
-patches
+de <- table(sd, "patches_de")
+meta <- table(sd, "patches_meta")
+meta
 ```
 
 
@@ -384,8 +392,8 @@ much more expressed in fibroblasts than in cancer cells (`fib_lfc`, difference
 in mean logcounts) and exclude them from the top genes.
 
 ```{r result-summary}
-z_score <- assay(patches, "meta_est_distance") / assay(patches, "meta_se_distance")
-z_raw <- assay(patches, "est_distance") / assay(patches, "se_distance")
+z_score <- assay(meta, "est_distance") / assay(meta, "se_distance")
+z_raw <- assay(de, "est_distance") / assay(de, "se_distance")
 
 # CHANGE the reference population and threshold for other designs.
 sce_all <- table(sd)
@@ -399,7 +407,7 @@ gene_summary <- data.frame(
   positive = rowMeans(z_score > 2, na.rm = TRUE),
   negative = rowMeans(z_score < -2, na.rm = TRUE),
   raw_recurrent = rowMeans(abs(z_raw) > 2, na.rm = TRUE),
-  mean_effect = rowMeans(assay(patches, "meta_est_distance"), na.rm = TRUE),
+  mean_effect = rowMeans(assay(meta, "est_distance"), na.rm = TRUE),
   fib_lfc = fib_lfc[rownames(z_score)]
 )
 gene_summary$possible_spillover <- gene_summary$fib_lfc > max_fib_lfc
