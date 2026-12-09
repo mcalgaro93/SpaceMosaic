@@ -4,7 +4,7 @@
 #   Rscript dev/moran_toy_example.R
 
 
-required_packages <- c("FNN", "Matrix")
+required_packages <- c("BiocParallel", "cli", "FNN", "Matrix")
 missing_packages <- required_packages[
   !vapply(required_packages, requireNamespace, logical(1L), quietly = TRUE)
 ]
@@ -24,6 +24,8 @@ if (!file.exists("DESCRIPTION") ||
 # Source the development versions rather than an installed package.
 source("R/DE.R")
 source("R/getPatches.R")
+source("R/moranParallel.R")
+source("R/moranBlocks.R")
 source("R/moran.R")
 
 set.seed(42)
@@ -58,7 +60,7 @@ fit <- patchDE(
 )
 
 set.seed(42)
-moran_result <- moranTest(
+moran_result <- getMoranGlobal(
   residuals = fit$residuals,
   xy = xy,
   patch = patch,
@@ -66,7 +68,8 @@ moran_result <- moranTest(
   n_permutations = 999,
   alternative = "greater",
   p_adjust_method = "BH",
-  adjustment_scope = "global"
+  adjustment_scope = "global",
+  BPPARAM = BiocParallel::SerialParam(RNGseed = 42L)
 )
 
 print(

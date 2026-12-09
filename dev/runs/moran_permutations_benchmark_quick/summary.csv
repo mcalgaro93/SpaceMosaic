@@ -1,0 +1,5 @@
+"scenario","n_permutations","repetitions","median_seconds","min_seconds","max_seconds","n_pairs","n_ok","relative_to_descriptive","relative_to_ols"
+"Descriptive",0,1,0.221,0.221,0.221,1000,893,1,0.610497237569061
+"Analytical OLS",0,1,0.362,0.362,0.362,1000,893,1.63800904977376,1
+"9 permutations",9,1,0.442,0.442,0.442,1000,893,2,1.22099447513812
+"19 permutations",19,1,0.606999999999999,0.606999999999999,0.606999999999999,1000,893,2.74660633484162,1.67679558011049

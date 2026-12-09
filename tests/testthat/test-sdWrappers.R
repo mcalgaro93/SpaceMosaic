@@ -77,12 +77,16 @@ expect_meta_results <- function(sd, expected) {
   expect_equal(W[rownames(expected$W), , drop = FALSE], expected$W)
 }
 
-# Check the patch-table assays written by moranTest.sd() against the data
-# frame returned by moranTest.spe().
+# Permutation p-values are seeded through BiocParallel, not set.seed().
+moran_bp <- function() BiocParallel::SerialParam(RNGseed = 99)
+
+# Check the patch-table assays written by getMoranGlobal.sd() against the data
+# frame returned by getMoranGlobal.spe().
 expect_moran_results <- function(sd, expected) {
   patches <- sd_table(sd, "patches")
   idx <- cbind(expected$gene, expected$patch)
-  for (stat in c("observed", "expected", "p_value", "p_adjusted", "status")) {
+  for (stat in c("observed", "expected", "variance", "p_value", "p_adjusted",
+                "status")) {
     expect_equal(
       SummarizedExperiment::assay(patches, paste0("moran_", stat))[idx],
       expected[[stat]]
@@ -556,7 +560,7 @@ test_that("patchMetaAnalysis.sd works after patchDE.sd with resid_mse = TRUE", {
   expect_meta_results(result, expected)
 })
 
-test_that("moranTest.sd matches moranTest.spe", {
+test_that("getMoranGlobal.sd matches getMoranGlobal.spe", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
 
   de_spe <- patchDE.spe(
@@ -568,19 +572,48 @@ test_that("moranTest.sd matches moranTest.spe", {
     return_residuals = TRUE, verbose = FALSE
   )
 
-  set.seed(99)
-  expected <- moranTest.spe(de_spe$spe, k = 5, n_permutations = 19)
-  set.seed(99)
-  result <- moranTest.sd(sd_de, k = 5, n_permutations = 19)
+  expected <- getMoranGlobal.spe(de_spe$spe, k = 5, n_permutations = 19,
+                                 verbose = FALSE, BPPARAM = moran_bp())
+  result <- getMoranGlobal.sd(sd_de, k = 5, n_permutations = 19,
+                              verbose = FALSE, BPPARAM = moran_bp())
 
   expect_moran_results(result, expected)
-  moran_info <- S4Vectors::metadata(sd_table(result, "patches"))$SpaceMosaic$moranTest
+  moran_info <- S4Vectors::metadata(sd_table(result, "patches"))$SpaceMosaic$getMoranGlobal
   expect_identical(moran_info$assay_name, "residuals")
   expect_identical(moran_info$k, 5)
   expect_identical(moran_info$alternative, "greater")
 })
 
-test_that("moranTest.sd on a gene-subsetted table matches moranTest.spe", {
+test_that("getMoranGlobal.sd with OLS inference matches getMoranGlobal.spe", {
+  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
+
+  de_spe <- patchDE.spe(
+    obj$spe, predictor_cols = "distance_to_fibroblast", method = "limma",
+    return_residuals = TRUE, verbose = FALSE
+  )
+  sd_de <- patchDE.sd(
+    obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
+    return_residuals = TRUE, verbose = FALSE
+  )
+
+  expected <- getMoranGlobal.spe(de_spe$spe, k = 5, inference_method = "ols",
+                                 predictor_cols = "distance_to_fibroblast",
+                                 verbose = FALSE)
+  result <- getMoranGlobal.sd(sd_de, k = 5, inference_method = "ols",
+                              predictor_cols = "distance_to_fibroblast",
+                              verbose = FALSE)
+
+  expect_moran_results(result, expected)
+  moran_info <- S4Vectors::metadata(sd_table(result, "patches"))$SpaceMosaic$getMoranGlobal
+  expect_identical(moran_info$inference_method, "ols")
+  expect_identical(moran_info$predictor_cols, "distance_to_fibroblast")
+  expect_error(getMoranGlobal.sd(sd_de, inference_method = "ols"),
+               "predictor_cols must be")
+  expect_error(getMoranGlobal.sd(sd_de, predictor_cols = "distance_to_fibroblast"),
+               "only used when inference_method")
+})
+
+test_that("getMoranGlobal.sd on a gene-subsetted table matches getMoranGlobal.spe", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
 
   de_spe <- patchDE.spe(
@@ -593,10 +626,10 @@ test_that("moranTest.sd on a gene-subsetted table matches moranTest.spe", {
   )
   spatialdataR::table(sd_gene_sub, "table") <- sd_table(sd_gene_sub)[1:10, ]
 
-  set.seed(99)
-  expected <- moranTest.spe(de_spe$spe[1:10, ], k = 5, n_permutations = 19)
-  set.seed(99)
-  result <- moranTest.sd(sd_gene_sub, k = 5, n_permutations = 19)
+  expected <- getMoranGlobal.spe(de_spe$spe[1:10, ], k = 5, n_permutations = 19,
+                                 verbose = FALSE, BPPARAM = moran_bp())
+  result <- getMoranGlobal.sd(sd_gene_sub, k = 5, n_permutations = 19,
+                              verbose = FALSE, BPPARAM = moran_bp())
 
   # The patch table keeps every gene of patchDE.sd(); untested ones are NA.
   expect_moran_results(result, expected)
@@ -605,7 +638,7 @@ test_that("moranTest.sd on a gene-subsetted table matches moranTest.spe", {
   expect_true(all(is.na(observed[-(1:10), ])))
 })
 
-test_that("moranTest.sd gives the patch table rows when patchDE.sd has not been run", {
+test_that("getMoranGlobal.sd gives the patch table rows when patchDE.sd has not been run", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
   sce <- sd_table(obj$sd)
   SummarizedExperiment::assay(sce, "residuals") <-
@@ -615,10 +648,10 @@ test_that("moranTest.sd gives the patch table rows when patchDE.sd has not been 
   SummarizedExperiment::assay(spe_res, "residuals") <-
     as.matrix(SummarizedExperiment::assay(spe_res, "logcounts"))
 
-  set.seed(99)
-  expected <- moranTest.spe(spe_res, k = 5, n_permutations = 19)
-  set.seed(99)
-  result <- moranTest.sd(obj$sd, k = 5, n_permutations = 19)
+  expected <- getMoranGlobal.spe(spe_res, k = 5, n_permutations = 19,
+                                 verbose = FALSE, BPPARAM = moran_bp())
+  result <- getMoranGlobal.sd(obj$sd, k = 5, n_permutations = 19,
+                              verbose = FALSE, BPPARAM = moran_bp())
 
   expect_identical(rownames(sd_table(result, "patches")), rownames(spe))
   expect_moran_results(result, expected)
@@ -634,7 +667,8 @@ test_that("patchDE.sd replaces earlier DE, meta-analysis and Moran results", {
   ) |>
     patchMetaAnalysis.sd(embedding_name = "Z", summarize_subgroups = TRUE,
                          cellmeta_cols = "distance_to_fibroblast") |>
-    moranTest.sd(k = 5, n_permutations = 19)
+    getMoranGlobal.sd(k = 5, n_permutations = 19,
+                      verbose = FALSE, BPPARAM = moran_bp())
   before <- sd_table(sd_all, "patches")
   expect_true(all(c("resid_mse", "moran_status") %in%
                     SummarizedExperiment::assayNames(before)))
@@ -724,7 +758,7 @@ test_that(".sd wrappers give informative errors on invalid input", {
                "must be a SpatialData object")
   expect_error(patchMetaAnalysis.sd(with_patch(rep("1", ncol(spe)))$sd),
                "run patchDE.sd\\(\\) first")
-  expect_error(moranTest.sd(sd), "not found in assay names")
+  expect_error(getMoranGlobal.sd(sd), "not found in assay names")
 })
 
 test_that(".sd wrappers take coordinates from a labels element", {

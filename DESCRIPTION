@@ -27,6 +27,7 @@ License: Artistic-2.0
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 Imports:
+    BiocParallel,
     cli,
     data.table,
     FNN,
@@ -51,13 +52,16 @@ Suggests:
     HDF5Array,
     knitr,
     MerfishData,
+    mclust,
     patchwork,
     rmarkdown,
     sf,
     shiny,
     spatialdataR,
+    spdep,
     testthat (>= 3.0.0),
     tidyr,
+    tidytext,
     uwot,
     viridis,
     dplyr,
@@ -65,3 +69,4 @@ Suggests:
     tibble
 VignetteBuilder: knitr
 Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.2

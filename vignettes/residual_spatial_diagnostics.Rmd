@@ -1,0 +1,3770 @@
+---
+title: "Residual spatial autocorrelation across patch configurations"
+author: "Matteo Calgaro"
+date: "`r Sys.Date()`"
+output:
+  BiocStyle::html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+vignette: >
+  %\VignetteIndexEntry{Residual spatial autocorrelation across patch configurations}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+    echo = TRUE, message = FALSE, warning = TRUE,
+    fig.width = 9, fig.height = 5
+)
+library(SpaceMosaic)
+library(HDF5Array)
+library(SpatialExperiment)
+library(ggplot2)
+library(dplyr)
+library(tidytext)
+library(patchwork)
+```
+
+# Take-home messages {-}
+
+- **Check what the model leaves unexplained.** Spatial patterns in residuals
+  (the differences between observed and fitted values) can reveal tissue
+  organization that the model has not captured. Overall summaries and cell-level
+  maps help identify where these patterns occur.
+- **Accounting for tissue context can improve the analysis.** Including relevant
+  spatial features can reduce unexplained patterns and change estimated
+  biological associations. Revise the model only with a specific biological
+  rationale, accepting that some residual structure may remain: repeated
+  adaptation to the same data risks overfitting.
+- **Check whether conclusions hold across spatial scales.** Results can depend
+  on how the tissue is divided into regions and how neighboring cells are
+  defined. Compare several reasonable settings; smaller regions can leave less
+  information for detecting spatial patterns.
+- **Match the response to the extent of the problem.** If a residual pattern is
+  driven by only a few cells, inspect their quality, location, and influence
+  before adding model complexity. A small cluster alone establishes neither a
+  technical problem nor a need to revise the model.
+- **Better diagnostics support, but do not validate, biological conclusions.**
+  A lack of detected residual structure does not prove that a model is correct.
+  Incomplete tissue annotations and approximate statistical tests remain
+  limitations; use improved annotations and independent data to strengthen
+  interpretation.
+
+# Introduction
+
+Assessing residual spatial autocorrelation within each patch, to identify
+spatial structure that remains unexplained by the fitted within-patch regression
+model, is a good diagnostic practice in spatial analysis. Indeed, residual
+spatial autocorrelation can indicate that the model is missing important
+spatially structured covariates which could lead to biased estimates and
+inflated type I error rates.
+
+Here we present a workflow for computing residual spatial autocorrelation using
+Moran’s I statistics, both at the global (patch-gene) and local (cell-level)
+scales.
+
+In particular, we show:
+
+- how to run `getMoranGlobal()` after fitting a within-patch regression model;
+
+- how to detect patches and genes showing higher levels of residual spatial
+  autocorrelation;
+
+- how to run `getMoranLocal()` to focus on specific patches and genes of
+  interest;
+
+- how to visualize the spatial distribution of residuals, local Moran's I values, 
+  and the residual-lag quadrants, and Moran scatterplots for specific patch-gene 
+  combinations;
+
+- how residual autocorrelation varies with different patch sizes and the number
+  of neighbors used to define the spatial graphs used to compute the statistics.
+
+## Set up patches and differential expression
+
+We reuse the "Immune Surveillance" scenario from `vignette("mouse_colon")`: *how
+does the transcriptional state of the colon epithelium change as a function of
+its proximity to immune cells?* Epithelial cells are the analysis unit, and `X`
+is the number of immune cells among each cell's 100 nearest neighbors.
+
+```{r data-load, fig.cap="Spatial distribution of epithelial and immune cells in the mouse colon sample. All other cell types are grey.", fig.align = 'center'}
+#| fig-width: 7
+#| fig-height: 7
+h5_path <- system.file("extdata", "mouse_colon", package = "SpaceMosaic")
+spe <- HDF5Array::loadHDF5SummarizedExperiment(h5_path)
+rownames(spatialCoords(spe)) <- spe$cell_id
+xy <- spatialCoords(spe)
+cell_types <- spe$tier1
+
+# Spatial distribution of epithelial and immune cells
+coords <- data.frame(xy, cell_types = as.character(cell_types))
+ggplot(coords, aes(x, y, color = ifelse(cell_types %in% c("Epithelial", "Immune"),
+    cell_types, "Other"
+))) +
+    geom_point(size = 0.5) +
+    coord_fixed() +
+    theme_void() +
+    theme(legend.position = "bottom") +
+    scale_color_manual(values = c(
+        Epithelial = "blue",
+        Immune = "red",
+        Other = "grey80"
+    )) +
+    labs(color = "Cell Type") +
+    guides(color = guide_legend(override.aes = list(size = 3)))
+```
+
+```{r embedding-and-predictor, class.source = "fold-show"}
+# Compute Cellular Neighborhoods (Z)
+Z <- embedCellNeighborhoods(
+    mat = reducedDim(spe, "PCA"),
+    xy = xy,
+    ks = c(5, 50)
+)
+
+# Global setup
+is_epithelial <- cell_types == "Epithelial"
+is_immune <- cell_types == "Immune"
+
+k_neighbors <- 100
+nn_indices <- FNN::get.knn(data = as.matrix(xy), k = k_neighbors)$nn.index
+X <- apply(nn_indices, 1, function(row) sum(is_immune[row]))
+use <- is_epithelial
+```
+
+```{r patches, class.source = "fold-show"}
+# Construct patches
+set.seed(123)
+patches_res <- getPatches(
+    xy = spatialCoords(spe)[use, ],
+    X = X[use],
+    Z = Z[use, ],
+    npatches = 100,
+    n_iters = 15,
+    log_iters = TRUE
+)
+patches <- patches_res$patch
+
+# Patch diagnostics
+diagnostics <- getPatchDiagnostics(
+    xy = as.matrix(spatialCoords(spe)[use, , drop = FALSE]),
+    X = X[use],
+    patches = patches_res
+)
+```
+
+After creating the patches with `getPatches()` and collecting the diagnostics
+with `getPatchDiagnostics()` (discussed in `vignette("patch_diagnostics")`), we
+can proceed to test the association between gene-expression and immune-neighbor
+counts within each patch. Note that `return_residuals = TRUE` is required to
+retain the regression residuals for subsequent Moran analysis.
+
+```{r de, class.source = "fold-show"}
+# Reuse the same predictor data frame for fitting and OLS diagnostics
+de_predictors <- data.frame(X = X[use])
+
+# Fit within-patch regression models and compute residuals
+de_res <- patchDE(
+    y = t(assay(spe, "counts")[, use]),
+    df = de_predictors,
+    patch = patches,
+    method = "hasty",
+    pearson = TRUE,
+    tot = colSums(assay(spe, "counts")[, use]),
+    return_residuals = TRUE
+)
+```
+
+# Global Moran's I
+
+```{r moran, class.source = "fold-show"}
+# Test spatial autocorrelation of residuals
+moran_res <- getMoranGlobal(
+    residuals = de_res$residuals,
+    xy = spatialCoords(spe)[use, ],
+    patch = patches,
+    k = 10,
+    inference_method = "ols",
+    df = de_predictors
+)
+
+head(moran_res)
+```
+
+The same `de_predictors` data frame is supplied to `patchDE()` and
+`getMoranGlobal()` to allow `inference_method = "ols"` to compute the null 
+expectation and variance of Moran's I conditional on the fitted within-patch 
+regression model. 
+
+For each patch-gene pair, `getMoranGlobal()` returns these columns, in order:
+
+| Columns | Meaning |
+|---------|---------|
+| `patch`, `gene`, `n_cells` | Patch and gene identifiers, and number of cells in the patch. |
+| `observed`, `expected`, `variance` | Observed Moran's I and its expectation and variance under the selected null hypothesis. |
+| `p_value`, `p_adjusted`, `status` | Raw and multiple-testing-adjusted p-values, and calculation status. |
+| `inference_method`, `alternative`, `n_permutations` | Inference settings used for the calculation. |
+| `k`, `effective_k` | Requested and actual number of neighbors selected per cell before graph symmetrization. |
+
+The observed statistic is
+$$I_{\mathrm{obs}}=\frac{n}{S_0}
+  \frac{\sum_{i=1}^{n}\sum_{j=1}^{n}w_{ij}z_i z_j}
+       {\sum_{i=1}^{n}z_i^2},
+  \qquad z_i=r_i-\bar r.$$
+Here $n$ is the number of cells, $w_{ij}=1$ if at least one of cells $i$ and $j$
+selects the other among its neighbors, and $w_{ij}=0$ otherwise, with no
+self-edges. $S_0=\sum_{ij}w_{ij}$ is the sum of all weights. The numerator
+measures covariation between connected cells; the denominator measures residual
+variation. Centering is retained explicitly even though OLS residuals have
+approximately zero mean when the model includes an intercept.
+
+## Null expectation, variance and inference
+
+Moran's I describes spatial structure, while its inferential interpretation
+depends on the chosen null model. Through `inference_method`, `getMoranGlobal()`
+offers two references: random reassignment of residual values (`"permutation"`)
+or a regression-adjusted reference (`"ols"`). The observed statistic is the
+same; the null expectation and p-value calculation differ.
+
+The following table summarizes the null hypotheses and the intended use of each
+method.
+
+| Aspect | `inference_method = "permutation"` | `inference_method = "ols"` |
+|---|---|---|
+| **Null hypothesis** | Residual values are exchangeable across cells: all reassignments are equally plausible, conditional on the predictors and graph. | The specified linear model holds, with independent Gaussian errors of common variance. |
+| **Reference** | Random reassignments of the observed residual values, keeping the graph fixed. | A model-based reference accounting for dependence introduced by fitting the regression. |
+| **Expected Moran’s I** | $-1/(n-1)$. | Depends on the fitted design and spatial graph. |
+| **Useful for** | Assessing whether the observed spatial arrangement is unusual relative to randomly rearranging the same values. | Assessing whether residual spatial structure exceeds what is expected after fitting the specified regression. |
+| **Main limitation** | Fitted regression residuals are generally not exchangeable, so permutation p-values need not be calibrated for the regression null. | Relies on the OLS assumptions; p-values use a normal approximation, with additional approximation when the response is an estimated Pearson transformation. |
+
+For the OLS method used here, the null moments account for the constraints
+imposed by fitting, including orthogonality between residuals and the columns
+of the design matrix. The analytical expectation and variance are returned in
+`expected` and `variance`, respectively.
+
+Let the within-patch design matrix be $X$, its effective rank be $p$,
+and the residual degrees of freedom be $\nu=n-p$. The residual projection is
+$P=I_n-X(X^\top X)^{-1}X^\top$, or the equivalent orthogonal projection for a
+rank-deficient design. For the symmetric weights used here, the corrected null
+moments are
+$$E_0[I\mid X]=\frac{n}{S_0}\frac{\operatorname{tr}(PW)}{\nu},$$
+$$\operatorname{Var}_0(I\mid X)=
+\left(\frac{n}{S_0}\right)^2\frac{2}{\nu(\nu+2)}
+\left[\operatorname{tr}(PWPW)-\frac{\operatorname{tr}(PW)^2}{\nu}\right].$$
+These moments depend on the graph and fitted predictor subspace and are shared
+by genes using the same design within a patch. With only an intercept, the
+expectation reduces to $-1/(n-1)$. 
+
+These are the Cliff--Ord OLS moments (Cliff and Ord, 1981, p. 203), also used by
+[`spdep::lm.morantest()`](https://r-spatial.github.io/spdep/reference/lm.morantest.html).
+They are exact under independent Gaussian errors with common variance,
+conditional on the design. In this example the OLS response is itself an
+estimated Pearson transformation, so these moments approximate the full
+pipeline. The p-values additionally use a normal approximation to
+$(I_{\mathrm{obs}}-E_0[I])/\sqrt{\operatorname{Var}_0(I)}$.
+
+Consequently, OLS p-values are calculated with `n_permutations = 0`; no
+permutations are needed or allowed in this mode. By default the alternative is
+`"greater"` and `p_adjusted` uses BH correction across all patch-gene tests in
+that call. In `inference_method = "permutation"` mode, `n_permutations = 0` 
+instead leaves p-values missing and `variance` is `NA`. With positive 
+`n_permutations`, the permutation method randomly reassigns the final residuals.
+That is a different null hypothesis, not a substitute for the OLS correction.
+
+The `variance` column describes the variability of Moran's I under the null
+model. Its square root can be used to express the difference between `observed`
+and `expected` in units of null standard deviation:
+
+```{r moran-standardized-diagnostic}
+moran_res |>
+    dplyr::filter(status == "ok", is.finite(variance), variance > 0) |>
+    dplyr::mutate(
+        null_sd = sqrt(variance),
+        z_score = (observed - expected) / null_sd
+    ) |>
+    dplyr::select(patch, gene, observed, expected, variance, z_score,
+                  p_value, p_adjusted) |>
+    head()
+```
+
+Within each patch, `effective_k` is limited to `min(k, n_cells - 1)`. A status
+of `"ok"` means the calculation completed. Other statuses identify fewer than
+three cells, non-finite or constant residuals, exhausted residual degrees of
+freedom, residuals incompatible with the supplied OLS predictors, or zero null
+variance. In these cases p-values are missing; for OLS-specific failures an
+observed statistic may still be available. The summaries below use `status ==
+"ok"`.
+
+## Summarizing residual spatial autocorrelation
+
+In this example we obtain `r sum(moran_res$status == "ok")` successfully
+calculated Moran results out of `r nrow(moran_res)` patch-gene pairs (i.e., the
+`r round(sum(moran_res$status == "ok")/nrow(moran_res) * 100, 2)`%). The
+remaining pairs are excluded according to `status`. Constant residuals can arise
+when a gene is not expressed in any cell of a patch; model-specific failures
+are reported separately.
+
+```{r moran-status-summary}
+dplyr::count(moran_res, status, name = "n_patch_gene_pairs")
+```
+
+```{r adamts6_example, include=FALSE}
+# Patch 27, gene Adamts6
+idx <- which(!is.na(patches) & patches == 27)
+
+counts_adamts6 <- as.numeric(
+    assay(spe, "counts")["Adamts6", use, drop = FALSE]
+)[idx]
+
+residuals_adamts6 <- de_res$residuals[idx, "Adamts6"]
+
+data.frame(
+    n_cells = length(idx),
+    n_expressing = sum(counts_adamts6 > 0),
+    min_count = min(counts_adamts6),
+    max_count = max(counts_adamts6),
+    max_abs_residual = max(abs(residuals_adamts6))
+)
+```
+
+For visualization we use $\Delta I=I_{\mathrm{obs}}-E_0[I\mid X]$,
+computed as `observed - expected`. Here it is the displacement from the
+OLS-corrected expectation, not $I+1/(n-1)$. Values near zero indicate little
+departure from that model-specific null expectation. Positive and negative
+values indicate more and less spatial concordance than expected under the
+fitted model, respectively. A positive displacement alone does not establish
+statistical significance, and its interpretation depends on patch size,
+geometry, predictors and the spatial neighborhood used.
+
+As shown in \@ref(fig:moran-delta-i), the distribution of $\Delta I$ is skewed
+to the right, with a long tail of patch-gene pairs showing residual spatial
+autocorrelation.
+
+```{r moran-delta-i, fig.height=5, fig.width=15, fig.cap="Distribution of residual Moran's I displacement from its expected value across patches."}
+#| fig-height: 5
+#| fig-width: 7
+moran_res_ok <- dplyr::filter(moran_res, status == "ok") |>
+    dplyr::mutate(
+        delta_i = observed - expected,
+        patch = reorder(factor(patch), delta_i, median, decreasing = TRUE)
+    )
+
+ggplot(moran_res_ok, aes(x = delta_i)) +
+    geom_histogram(binwidth = 0.01, fill = "cyan4", color = "white") +
+    # geom_density(aes(y = ..count.. * 0.01), color = "#D55E00", linewidth = 1) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    scale_y_sqrt() +
+    theme_minimal() +
+    labs(
+        x = expression(paste(Delta, "I = Observed Moran's I - Expected Moran's I")),
+        y = "Count of patch-gene pairs"
+    )
+```
+
+## Patch and gene level summaries
+
+The boxplots in \@ref(fig:moran-patch-boxplot) show that patches have similar
+$\Delta I$ profiles and, at first sight, no patch stands out as having
+systematically higher or lower residual autocorrelation. The median $\Delta I$
+is close to zero for all patches, but the upper tail of the distribution is long
+and patch-specific. This suggests that some genes in some patches have residual
+spatial structure that is not explained by the within-patch regression model.
+
+```{r moran-patch-boxplot, fig.height=5, fig.width=15, fig.cap="Distribution of residual Moran's I displacement from its expected value across patches. Each boxplot pools all genes within a patch. Patches are ordered by median displacement."}
+#| fig-height: 5
+#| fig-width: 15
+
+ggplot(moran_res_ok, aes(patch, delta_i)) +
+    geom_boxplot(outlier.alpha = 0.25) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(
+        x = "Patch (ordered by median)",
+        y = expression(paste(Delta, "I"))
+    )
+```
+
+The most extreme patch-gene pairs can be simply extracted from the `moran_res`
+table (first 10 patch-gene pairs are showed).
+
+```{r top-genes}
+moran_res_ok |>
+    dplyr::arrange(desc(delta_i)) |>
+    dplyr::select(patch, gene, n_cells, delta_i) |>
+    head(10)
+```
+
+To examine residual spatial autocorrelation from complementary perspectives, we
+summarize $\Delta I$ first by patch and then by gene.
+
+For each patch, we report the median, selected upper percentiles (75th, 90th,
+95th, and 99th), and maximum $\Delta I$. These summaries distinguish patches
+with broadly elevated values from those where residual spatial structure is
+concentrated in a small subset of genes.
+
+We also count the genes exceeding a common descriptive threshold and the number 
+of significant genes. While the latter reflects statistical significance, the former
+describes how widespread large residual Moran displacements are across genes.
+Here, we define this threshold as the median of the patch-specific maximum 
+$\Delta I$ values. This provides a dataset-specific reference for comparing the 
+upper tails across patches. In this example, the threshold is 
+`r round(median(by(moran_res_ok$delta_i, moran_res_ok$patch, max)), 2)`.
+
+The following table shows the ten patches with the largest number of genes above
+this threshold.
+
+```{r patch-summary}
+# Median max value of delta_i per patch
+threshold <- median(by(moran_res_ok$delta_i, moran_res_ok$patch, max))
+
+patch_moran_diagnostics_summary <- moran_res_ok |>
+    dplyr::group_by(patch) |>
+    dplyr::summarise(
+        n_genes_above_threshold = sum(delta_i > threshold),
+        n_genes_significant = sum(p_adjusted < 0.05),
+        median_delta_i = median(delta_i),
+        p75_delta_i = quantile(delta_i, 0.75),
+        p90_delta_i = quantile(delta_i, 0.9),
+        p95_delta_i = quantile(delta_i, 0.95),
+        p99_delta_i = quantile(delta_i, 0.99),
+        max_delta_i = max(delta_i)
+    )
+
+patch_moran_diagnostics_summary |>
+    dplyr::arrange(desc(n_genes_above_threshold)) |>
+    head(10)
+```
+
+Patches with more genes above the threshold are candidates for further
+inspection, particularly through maps of the corresponding regression residuals
+and Moran's I scatterplots.
+
+We then summarize the results by gene. For each gene, we report the same
+distribution summaries across all patches and count the patches where $\Delta I$
+exceeds the common threshold. Ranking genes by this count highlights those with 
+elevated residual spatial autocorrelation in multiple patches.
+
+```{r gene-summary}
+# Spatially autocorrelated genes across patches
+gene_moran_diagnostics_summary <- moran_res_ok |>
+    dplyr::group_by(gene) |>
+    dplyr::summarise(
+        n_patches_above_threshold = sum(delta_i > threshold),
+        n_patches_significant = sum(p_adjusted < 0.05),
+        median_delta_i = median(delta_i),
+        p75_delta_i = quantile(delta_i, 0.75),
+        p90_delta_i = quantile(delta_i, 0.9),
+        p95_delta_i = quantile(delta_i, 0.95),
+        p99_delta_i = quantile(delta_i, 0.99),
+        max_delta_i = max(delta_i)
+    )
+
+gene_moran_diagnostics_summary |>
+    dplyr::arrange(desc(n_patches_above_threshold)) |>
+    head(10)
+```
+
+Previous summaries highlighted **Fos** as one of the genes with the largest
+number of patches showing elevated residual spatial autocorrelation. To delve
+deeper, we can inspect characteristics of the patches where its $\Delta I$
+values are largest.
+
+Firstly, we join the patch-level diagnostics, the Moran's I diagnostics per
+patch, and the $\Delta I$ values for the gene of interest. Then, we visualize
+the spatial map of the patches in \@ref(fig:patch-polys-plot). The left panel
+shows patches colored by the number of genes with $\Delta I$ above the
+threshold. The right panel focuses on patches where the gene of interest shows
+residual spatial autocorrelation above the threshold (outlined in red) and are
+colored by the corresponding $\Delta I$ values.
+
+```{r patch-polys}
+# Inizialize patch-level diagnostics
+patch_data <- diagnostics$patch_diagnostics |>
+    dplyr::mutate(connectivity = ifelse(strict_component_fraction == 1, "Connected", "Fragmented"))
+
+# Join the patch-level diagnostics to patch_moran_diagnostics_summary
+patch_data <- dplyr::left_join(
+    x = patch_data,
+    y = patch_moran_diagnostics_summary,
+    by = "patch"
+)
+
+gene_of_interest <- "Fos"
+# Join the patch-level diagnostics to the delta_i values for Fos
+patch_data <- dplyr::left_join(
+    x = patch_data,
+    y = moran_res_ok |>
+        dplyr::filter(gene == gene_of_interest) |>
+        dplyr::select(patch, delta_i, p_adjusted),
+    by = "patch"
+)
+
+# Get patch centroids for plotting
+centroids <- aggregate(spatialCoords(spe)[use, ], by = list(patch = patches), FUN = mean)
+
+# getPatchPolys() returns each patch's convex-hull vertices and joins the
+# supplied patch-level diagnostics to those vertices for plotting.
+poly_df <- getPatchPolys(
+    xy = spatialCoords(spe)[use, ],
+    patch = patches,
+    patch_data = patch_data
+)
+```
+
+```{r patch-polys-plot, fig.width=12, fig.height=7, fig.cap="Spatial map of patches. On the left patches are colored by the number of genes with residual spatial autocorrelation higher than the threshold. On the right patches are colored by the delta I values for Fos (those exceeding the threshold are outlined in red). Solid outlines indicate BH-adjusted global p-values < 0.05; dotted outlines indicate non-significant tests.", fig.align = 'center'}
+#| fig-width: 13
+#| fig-height: 8
+ggplot(coords, aes(x = x, y = y)) +
+    geom_point(size = 0.1, color = "grey80") +
+    geom_polygon(
+        data = poly_df, aes(group = patch, fill = n_genes_above_threshold),
+        alpha = 0.5
+    ) +
+    geom_text(data = centroids, aes(x = x, y = y, label = patch), size = 2) +
+    scale_fill_viridis_c(breaks = c(0, 1, 2, 4, 6, 8), guide = "legend") +
+    coord_fixed() +
+    theme_void() +
+    theme(legend.position = "bottom") +
+    labs(fill = expression(paste("Genes with ", Delta, "I > threshold"))) |
+
+    ggplot(coords, aes(x = x, y = y)) +
+        geom_point(size = 0.1, color = "grey80") +
+        geom_polygon(
+            data = poly_df, aes(group = patch, fill = delta_i, color = delta_i > threshold,
+            linetype = p_adjusted < 0.05),
+            alpha = 0.5
+        ) +
+        geom_text(data = centroids, aes(x = x, y = y, label = patch), size = 2) +
+        scale_fill_viridis_c(begin = 0) +
+        scale_color_manual(values = c("FALSE" = "black", "TRUE" = "red")) +
+        scale_linetype_manual(values = c("FALSE" = "dotted", "TRUE" = "solid")) +
+        coord_fixed() +
+        theme_void() +
+        theme(legend.position = "bottom", legend.direction = "vertical") +
+        labs(
+            subtitle = paste0("Focus on ", gene_of_interest, " gene"),
+            fill = expression(paste(Delta, "I for Fos")),
+            color = expression(paste(Delta, "I > threshold")),
+            linetype = "Global BH-adjusted p < 0.05"
+        ) +
+        guides(color = guide_legend(override.aes = list(size = 3)),
+            linetype = guide_legend(override.aes = list(fill = "white",
+                color = "black", size = 1)))
+```
+
+From \@ref(fig:patch-summary-diagnostic-plot), we can see that patches with
+elevated Fos residual spatial autocorrelation are similar to other patches in
+terms of within-patch variability, patch size, and connectivity. Elevated Fos
+residual autocorrelation is therefore not obviously confined to patches with
+unusual values of these diagnostics.
+
+```{r patch-summary-diagnostic-plot, fig.cap="Patch-level diagnostic summary. Each point represents a patch, with its x-coordinate showing the number of cells in the patch and its y-coordinate showing the within-patch standard deviation of immune-neighbor counts. Points are colored by membership stability and shaped by connectivity. Patches exceeding the threshold for Fos residual spatial autocorrelation are highlighted.", fig.align = 'center'}
+# Extract cells in patches above threshold for Fos
+ggplot(patch_data, aes(x = n_cells, y = x_sd)) +
+    geom_point(aes(
+        fill = membership_stability, shape = connectivity,
+        alpha = delta_i > threshold
+    ), size = 3) +
+    geom_text(
+        data = subset(patch_data, delta_i > threshold), aes(label = patch),
+        vjust = -1, size = 3
+    ) +
+    scale_fill_viridis_c(limits = c(0, 1), na.value = "grey70") +
+    scale_shape_manual(values = c(Connected = 21, Fragmented = 24)) +
+    scale_alpha_manual(values = c("TRUE" = 1, "FALSE" = 0.3)) +
+    theme_minimal() +
+    labs(
+        x = "Cells per patch",
+        y = "Within-patch SD of immune-neighbor count",
+        fill = "Membership stability",
+        alpha = expression(paste("Fos ", Delta, "I > threshold")),
+        shape = "Connectivity"
+    )
+```
+
+## Main findings {-}
+
+- **Main result.** Residual spatial structure is concentrated in a subset of
+  patch-gene pairs despite patch medians of $\Delta I$ near zero. Fos is a
+  recurring example across multiple patches.
+- **Interpretive limit.** The data-derived screening threshold does not establish
+  significance, and OLS p-values remain approximate for this workflow. Elevated
+  $\Delta I$ flags unexplained structure without identifying its cause.
+- **Next step.** Prioritize candidates using upper-tail summaries alongside
+  adjusted Moran tests, then inspect their residual maps rather than relying
+  on patch averages.
+
+# Local Moran’s I
+
+While global Moran’s I summarizes residual spatial autocorrelation for an entire
+gene-patch combination, `getMoranLocal()` allows us to investigate residual
+spatial structure at the level of individual cells within patches.
+
+This is particularly useful for visualizing spatial patterns in residuals and
+identifying specific cells that contribute to the observed global Moran's I.
+
+Keeping Fos as the gene of interest, we can compute local Moran’s I using the
+`getMoranLocal()` function.
+
+```{r}
+# Calculate local Moran's I for Fos residuals
+moran_local <- getMoranLocal(
+    residuals = de_res$residuals[, gene_of_interest, drop = FALSE],
+    xy = spatialCoords(spe)[use, , drop = FALSE],
+    patch = patches,
+    k = 10
+)
+
+head(moran_local)
+```
+
+For each cell-gene pair, `getMoranLocal()` returns these columns, in order.
+Rows are ordered by gene and then by the original cell position.
+
+| Columns | Meaning |
+|---------|---------|
+| `cell_index`, `cell_id`, `patch`, `gene` | Original cell position, cell identifier, patch and gene. |
+| `x`, `y`, `n_cells` | Spatial coordinates and number of cells in the patch. |
+| `residual`, `residual_centered` | Regression residual and its within-patch centered value. |
+| `lag_centered`, `lag_scaled` | Spatial lag of centered residuals and its globally scaled counterpart. |
+| `local_i`, `local_i_scaled`, `quadrant` | Observed local Moran's I, its globally scaled contribution and the residual-lag quadrant. |
+| `expected`, `variance`, `z_score` | Null expectation and variance of `local_i`, and its standardized deviation from the expectation. Available with OLS inference. |
+| `p_value`, `p_adjusted`, `status`, `inference_status` | Raw and adjusted local p-values, descriptive calculation status and inference status. |
+| `inference_method`, `alternative` | Inference settings used for the calculation. |
+| `k`, `effective_k`, `complete_graph` | Requested and effective number of selected neighbors, and whether the patch graph is complete. |
+
+The observed local statistic is
+$$I_i=\frac{z_iL_i}{m_2}
+  =\frac{z_i\sum_{j=1}^{n}w_{ij}z_j}
+       {\frac{1}{n}\sum_{h=1}^{n}z_h^2},
+  \qquad z_i=r_i-\bar r.$$
+Here $r_i$ is the regression residual, $z_i$ is `residual_centered`, and
+$L_i=\sum_jw_{ij}z_j$ is `lag_centered`. The mean residual $\bar r$ is
+approximately zero, up to numerical precision, for OLS with an intercept.
+The spatial weights are the same symmetric binary weights used for global
+Moran's I, so $L_i$ is a **sum**, not a neighbor average. Its sign describes
+the balance of positive and negative neighboring residuals.
+
+The product $z_iL_i$ measures concordance or discordance between a cell's
+centered residual and its spatial lag. Dividing by the observed residual
+variation $m_2=\sum_i z_i^2/n$ normalizes this product. Constant residual
+vectors have $m_2=0$, so their local statistics are undefined.
+
+The scaled columns apply the same graph-wide factor:
+$$L_i^\ast=\frac{n}{S_0}L_i,
+  \qquad I_i^\ast=\frac{n}{S_0}I_i.$$
+They connect the local diagnostics to the observed global Moran's I:
+$$I=\frac{\sum_i I_i}{S_0}
+  =\frac{1}{n}\sum_i I_i^\ast
+  =\frac{\sum_i z_iL_i^\ast}{\sum_i z_i^2}.$$
+Thus, `mean(local_i_scaled)` equals the observed global statistic, and the
+Moran scatterplot of centered residuals against `lag_scaled` has that same
+slope through the origin. Standardizing both axes by the residual standard
+deviation preserves this relationship.
+
+The `quadrant` column records the signs of the centered residual and its lag:
+
+| Quadrant | Centered residual $z_i$ | Spatial lag $L_i$ |
+|----------|-------------------------|-------------------|
+| High–High | Positive | Positive |
+| Low–Low | Negative | Negative |
+| High–Low | Positive | Negative |
+| Low–High | Negative | Positive |
+
+High–High and Low–Low cells make positive contributions to the global statistic;
+High–Low and Low–High cells make negative contributions. Cells on either zero
+axis have a missing quadrant. Quadrants describe signs, not significance:
+by default their colors are descriptive, with optional significance-based opacity
+introduced below.
+
+As in the global output, `status` identifies valid calculations and inputs such
+as constant or non-finite residuals or patches with fewer than three cells.
+Cells without a patch are retained with status `"unassigned cell"`. In the
+default descriptive mode, the inferential quantities are missing and
+`inference_status` is `"not requested"`. With OLS inference, `inference_status`
+reports whether each local test is available independently of the descriptive
+statistic, as explained in the next section.
+
+## Optional local OLS inference
+
+The calculation above is descriptive by default (`inference_method = "none"`).
+To obtain local null moments and approximate p-values, supply the same predictors
+used for fitting. Here we test Fos across all cells and patches before selecting
+a patch for visualization:
+
+```{r moran-local-ols}
+moran_local_ols <- getMoranLocal(
+    residuals = de_res$residuals[, gene_of_interest, drop = FALSE],
+    xy = spatialCoords(spe)[use, , drop = FALSE],
+    patch = patches,
+    k = 10,
+    inference_method = "ols",
+    df = de_predictors,
+    alternative = "two.sided"
+)
+
+moran_local_ols |>
+    dplyr::select(cell_id, patch, gene, local_i, expected, variance,
+                  z_score, p_value, p_adjusted, inference_status) |>
+    head()
+```
+
+`expected` and `variance` refer to the unscaled `local_i`. The moments are
+calculated analytically under the Gaussian OLS null and account for the fitted
+design. Rescaling the local statistic by `n/S0` rescales its mean and standard
+deviation equally, so the z-score and p-value remain the same. The `status`
+column still describes the local statistic; `inference_status` independently
+reports whether its test is available. Zero null variance or exhausted residual
+degrees of freedom leave p-values missing without discarding a valid statistic.
+
+Local p-values use a normal approximation. BH correction here covers all valid 
+Fos cell-level tests in this call (`adjustment_scope = "global"`), not just 
+cells in the displayed patch. These approximate tests provide an exploratory 
+significance layer.
+
+Set `significance_level = 0.05` in `plotMoranQuadrants()` or
+`plotMoranScatter()` to emphasize cells with
+`p_adjusted < 0.05`. Significant cells use the specified `alpha`; non-significant
+cells and missing tests use `alpha * 0.2`. Colors and sizes retain their original
+meaning, and all cells remain in the plot. The opacity legend reports the cutoff
+without adding an automatic caption. Use `p_column = "p_value"` to select raw
+p-values explicitly; adjusted p-values are the default.
+
+## Visualizing residual spatial structure in patches
+
+Figure \@ref(fig:patch-residuals-plot) shows the spatial structure of Fos
+residuals in the patches where $\Delta I$ exceeds the threshold. This is
+possible through four complementary views produced by `plotMoranResiduals`,
+`plotMoranLocal`, `plotMoranQuadrants`, and `plotMoranScatter` functions which
+display the spatial distribution of residuals, local Moran's I, residual–lag
+quadrants, and the Moran scatterplot, respectively.
+
+```{r patch-residuals-plot, fig.cap="Spatial structure of Fos residuals in patches where delta I exceeds the threshold. For each patch, the top row shows the spatial distribution of residuals and local Moran's I, bottom row shows the residual–lag quadrants and the Moran scatterplot. In the bottom row, cells with adjusted local p-values < 0.05 have higher opacity; colors retain their descriptive meaning.", fig.width = 12, fig.height = 15, message = FALSE}
+#| fig-width: 12
+#| fig-height: 15
+patches_above_threshold <- moran_res_ok |>
+    dplyr::filter(gene == gene_of_interest, delta_i > threshold) |>
+    dplyr::arrange(desc(delta_i)) |>
+    dplyr::pull(patch)
+
+patch_below_threshold <- moran_res_ok |>
+    dplyr::filter(gene == gene_of_interest, delta_i <= threshold) |>
+    dplyr::arrange(abs(delta_i)) |>
+    dplyr::pull(patch) |>
+    head(1)
+
+# For each patch, create a map of the spatial distribution of Fos residuals
+patches_plot_list <- list()
+for (patch_id in c(patches_above_threshold, patch_below_threshold)) {
+    # Get cell coordinates and residuals for the gene of interest
+    moran_local_patch <- moran_local_ols[moran_local_ols$patch == patch_id & moran_local_ols$status == "ok", ]
+
+    p1 <- plotMoranResiduals(
+        data = moran_local_patch,
+        standardize = TRUE,
+        size = 2, alpha = 1,
+        background = coords, polygons = poly_df,
+        background_alpha = 0.7,
+        aspect = "free"
+    ) +
+        scale_fill_gradient2(
+            low = "blue", mid = "white", high = "red",
+            midpoint = 0, limits = c(-2, 6)
+        ) +
+        # Add title and subtitle in the first panel
+        labs(
+            title = paste0(
+                "Patch ", patch_id,
+                ifelse(patch_id == patch_below_threshold, " (below threshold)", "")
+            ),
+            subtitle = paste0(
+                "Observed Moran's I = ",
+                round(moran_res_ok$observed[moran_res_ok$patch == patch_id &
+                    moran_res_ok$gene == gene_of_interest], 3)
+            )
+        )
+
+    p2 <- plotMoranLocal(
+        data = moran_local_patch,
+        standardize = TRUE,
+        size = 2, alpha = 1,
+        background = coords,
+        polygons = poly_df,
+        background_alpha = 0.7,
+        aspect = "free"
+    ) +
+        scale_fill_gradient2(
+            low = "purple", mid = "white", high = "brown",
+            midpoint = 0, limits = c(-9, 9)
+        )
+
+    p3 <- plotMoranQuadrants(
+        data = moran_local_patch,
+        size = 2, alpha = 1,
+        background = coords,
+        polygons = poly_df,
+        background_alpha = 0.7,
+        aspect = "free",
+        significance_level = 0.05
+    )
+
+    p4 <- plotMoranScatter(
+        data = moran_local_patch,
+        standardize = TRUE,
+        size = 2, alpha = 1, 
+        significance_level = 0.05
+    ) +
+        scale_x_continuous(limits = c(-2, 6)) +
+        scale_y_continuous(limits = c(-1.5, 2.5))
+
+    patches_plot_list[[paste0("Patch ", patch_id)]] <- ((p1 | p2) / (p3 | p4)) +
+        plot_layout(widths = c(1, 1), heights = c(1, 1))
+}
+
+patchwork::wrap_plots(patches_plot_list, ncol = 3) +
+    plot_layout(widths = 1, guides = "collect") &
+    theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+Note that the last patch in the figure is below the threshold, and its Moran
+scatterplot shows a slope near zero. It provides a contrasting example without
+residual spatial autocorrelation.
+
+Interestingly, the other patches show localized clusters of high residuals
+(e.g. patches 43, 27) or dispersed high residuals (e.g. patches 15, 54).
+
+## Main findings {-}
+
+- **Main result.** Cell-level maps distinguish localized Fos residual clusters
+  in patches 43 and 27 from more dispersed high residuals in patches 15 and 54,
+  revealing patterns that a patch-level statistic cannot locate.
+- **Interpretive limit.** Residual–lag quadrants describe spatial patterns;
+  their colors alone imply neither significance nor a biological mechanism.
+  Local OLS tests provide approximate, exploratory evidence.
+- **Next step.** Compare the flagged regions with tissue annotations and candidate
+  covariates to guide model revision. Apply multiple-testing correction across
+  the full local analysis before selecting regions for display.
+
+# Neighbor and patch size effects
+
+Residual Moran's I depends on both the fitted model and the spatial graph used
+to connect cells. Patch size determines which cells contribute to each
+regression and to each Moran calculation, whereas the neighborhood size
+determines which within-patch spatial relationships enter the statistic.
+Sensitivity to these choices helps us assess whether the residual patterns
+identified above persist across spatial scales.
+
+## Varying the neighborhood
+
+We begin by varying only the number of neighbors used for Moran's I, keeping the
+current 100-patch partition and the fitted regression residuals fixed. This
+isolates the effect of the diagnostic graph: the expression data, patch
+membership, regression model, and residual values are identical in all
+comparisons. Changing the patch configuration would also require refitting the
+within-patch models and will be considered separately.
+
+We compare `k = 5, 10, 20`, using `k = 10` as the reference from the preceding
+sections. 
+
+```{r moran-neighborhood-grid}
+k_values <- c(5L, 10L, 20L)
+reference_k <- 10L
+
+# Reuse the existing k = 10 calculation; only the graph changes for k = 5, 20.
+moran_by_k <- lapply(k_values, function(k_value) {
+    if (k_value == reference_k) {
+        return(moran_res)
+    }
+    getMoranGlobal(
+        residuals = de_res$residuals,
+        xy = spatialCoords(spe)[use, , drop = FALSE],
+        patch = patches,
+        k = k_value,
+        inference_method = "ols",
+        df = de_predictors
+    )
+})
+
+moran_res_k <- dplyr::bind_rows(moran_by_k) |>
+    dplyr::mutate(delta_i = observed - expected)
+```
+
+
+### Summarizing residual spatial autocorrelation
+
+The number of patch-gene pairs remains stable across all three neighborhood
+sizes. Note that, when the requested `k` exceeds the available neighbors, it is
+reduced to `n_cells - 1` rather than excluding the patch. In this dataset, all
+patches have more than 20 cells, so all three requested neighborhood sizes can
+be used without reduction.
+
+```{r moran-neighborhood-counts}
+moran_res_k |>
+    dplyr::count(k, status, name = "n_patch_gene_pairs") |>
+    group_by(k) |>
+    dplyr::mutate(pct = n_patch_gene_pairs / sum(n_patch_gene_pairs) * 100)
+```
+
+Consistent with Figure \@ref(fig:moran-delta-i), Figure
+\@ref(fig:moran-k-delta-i) shows right-skewed distributions of $\Delta I$ for
+all three neighborhood sizes. The medians stay close to zero, moving from
+slightly negative at `k = 5` to slightly positive at `k = 10, 20`, while the
+positive upper tail contracts. For the fixed patch partition and regression 
+residuals considered here, this pattern is consistent with residual spatial 
+structure being more apparent when using smaller neighborhoods. However, 
+increasing k also changes the spatial graph and can dilute localized patterns, 
+so this comparison alone does not establish a characteristic spatial scale or 
+imply that Moran's I generally decreases with neighborhood size.
+
+```{r moran-k-delta-i, fig.height=7, fig.width=7, fig.cap="Distribution of residual Moran's I displacement from its expected value across patches, varying the neighborhood size."}
+#| fig-height: 7
+#| fig-width: 7
+moran_res_k_ok <- dplyr::filter(moran_res_k, status == "ok") |>
+    dplyr::mutate(patch = reorder(factor(patch), delta_i, median, decreasing = TRUE))
+
+ggplot(moran_res_k_ok, aes(x = delta_i)) +
+    geom_histogram(aes(fill = as.factor(k)), binwidth = 0.01, color = "white") +
+    facet_grid(k ~ ., labeller = label_both) +
+    # geom_density(aes(y = ..count.. * 0.01, color = as.factor(k)), linewidth = 1) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    scale_y_sqrt() +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = expression(paste(Delta, "I = Observed Moran's I - Expected Moran's I")),
+        y = "Count of patch-gene pairs",
+        fill = "Neighborhood size (k)"
+    )
+```
+
+### Concordance of the top patch-gene pairs
+
+The distributions above describe how the magnitude of residual spatial
+autocorrelation changes with `k`, but do not show whether the same patch-gene
+pairs remain at the top. We summarize the agreement between the ranked lists
+using a concordance-at-the-top (CAT) plot.
+
+For two neighborhood sizes $k_a$ and $k_b$, let $T_a(m)$ and $T_b(m)$ denote the
+sets of the first $m$ patch-gene pairs in their respective rankings. Their
+concordance at depth $m$ is
+
+$$\mathrm{CAT}_{a,b}(m) = \frac{|T_a(m) \cap T_b(m)|}{m}.$$
+
+For example, a concordance of 0.8 at $m = 10$ means that eight of the ten
+top-ranked pairs are shared.
+
+```{r moran_k_ranked}
+# Get the ranked lists of patch-gene pairs for each k
+moran_k_ranked <- moran_res_k_ok |>
+    dplyr::group_by(k) |>
+    dplyr::arrange(desc(delta_i), .by_group = TRUE) |>
+    dplyr::mutate(rank = dplyr::row_number()) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(pair_id = paste0(patch, "_", gene)) |>
+    dplyr::select(k, pair_id, rank, delta_i)
+```
+
+Figure \@ref(fig:moran-k-cat) shows the three pairwise comparisons over the
+first 500 positions.
+
+```{r moran-k-cat, fig.width=8, fig.height=5, fig.cap="Concordance at the top between rankings obtained with k = 5, 10, 20. Each curve shows the proportion of shared patch-gene pairs among the first m positions of two rankings."}
+#| fig-width: 8
+#| fig-height: 5
+# Get 3 lists of ranked patch-gene pairs, one for each k
+ranked_lists <- split(moran_k_ranked$pair_id, moran_k_ranked$k)
+max_depth <- 500
+# Combinations of k values for pairwise comparisons
+k_comparisons <- combn(names(ranked_lists), 2, simplify = FALSE)
+# Compute Concordance at the Top (CAT) for each pairwise comparison
+moran_k_cat <- dplyr::bind_rows(lapply(k_comparisons, function(ks) {
+    a <- ranked_lists[[ks[1]]]
+    b <- ranked_lists[[ks[2]]]
+    depths <- seq_len(max_depth)
+    data.frame(
+        depth = depths,
+        concordance = vapply(depths, function(m) {
+            length(intersect(a[seq_len(m)], b[seq_len(m)])) / m
+        }, numeric(1)),
+        comparison = paste0("k = ", ks[1], " vs ", ks[2])
+    )
+}))
+
+ggplot(moran_k_cat, aes(
+    x = depth, y = concordance,
+    color = comparison
+)) +
+    geom_line() +
+    scale_y_continuous(
+        limits = c(0, 1),
+        labels = function(x) paste0(round(100 * x), "%")
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = "Number of top-ranked patch-gene pairs (m)",
+        y = "Shared pairs / m", color = NULL
+    )
+```
+
+The highest-ranked patch-gene pairs depend on neighborhood size, particularly
+when comparing the smallest and largest neighborhoods. This indicates that the
+diagnostic is sensitive to the spatial scale used to define the graph. The CAT
+plot compares rankings by $\Delta I$, rather than statistical significance.
+
+A possible way to take advantage from this is to consider multiple neighborhood
+sizes in the analysis, or to select a different approach to define the spatial
+graph that takes into account dynamically varying neighborhood sizes based on
+local cell density or other biological factors (e.g., adaptive k-nearest
+neighbors, delaunay triangulation, or spatially weighted graphs).
+
+### Patch and gene level summaries
+
+To better understand how the highest residual spatial autocorrelations
+distribute across patches and genes, we can compare the patches with the highest
+number of genes above the threshold and the genes with the highest number of
+patches above the threshold across different neighborhood sizes.
+
+First, we compute the threshold for each neighborhood size as the median of the
+patch-specific maximum $\Delta I$ values. This provides a dataset-specific
+reference for comparing the upper tails across patches and genes.
+
+```{r}
+threshold_by_k <-
+    moran_res_k_ok |>
+    dplyr::group_by(k, patch) |>
+    dplyr::summarise(max_delta_i = max(delta_i), .groups = "drop") |>
+    dplyr::group_by(k) |>
+    dplyr::summarise(threshold = median(max_delta_i), .groups = "drop")
+threshold_by_k
+```
+
+The following table shows the top five patches with the largest number of genes
+above the threshold for each neighborhood size.
+
+```{r }
+top_patches_by_k <- moran_res_k_ok |>
+    dplyr::group_by(k, patch) |>
+    dplyr::summarise(
+        n_genes_above_threshold = sum(delta_i > threshold_by_k$threshold[threshold_by_k$k == unique(k)]), 
+        n_genes_significant = sum(p_adjusted < 0.05),
+        .groups = "drop") |>
+    dplyr::arrange(k, desc(n_genes_above_threshold)) |>
+    dplyr::group_by(k)
+
+top_patches_by_k |>
+    dplyr::slice_head(n = 5)
+```
+
+Figure \@ref(fig:top-patches-plot-k) shows the number of genes with residual
+spatial autocorrelation above the threshold for each patch, faceted by
+neighborhood size (k).
+
+```{r top-patches-plot-k, fig.width=10, fig.height=5, fig.cap="Number of genes with residual spatial autocorrelation above the threshold for each patch, faceted by neighborhood size (k). Patches are ordered by the number of genes above the threshold.", fig.align = 'center'}
+#| fig-width: 10
+#| fig-height: 6
+ggplot(
+    top_patches_by_k |> dplyr::filter(n_genes_above_threshold > 0),
+    aes(
+        x = reorder(patch, desc(n_genes_above_threshold)),
+        y = n_genes_above_threshold, fill = as.factor(k)
+    )
+) +
+    geom_bar(stat = "identity", position = "dodge") +
+    facet_grid(k ~ ., labeller = label_both) +
+    geom_text(
+        data = threshold_by_k,
+        aes(label = paste0("Threshold = ", round(threshold, 2)), x = 60, y = 8)
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    scale_y_continuous(breaks = 1:10) +
+    labs(x = "Patch", y = "Number of genes above threshold", fill = "Neighborhood size (k)") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Even if the data-driven threshold adapts to the neighborhood size, the patches
+with the largest number of genes above the threshold are consistent across
+neighborhood sizes. Moreover, the plot shows patches with genes above threshold
+only at higher neighborhood sizes (e.g., for patch 46). This confirms the idea
+that the residual spatial structure is not uniform across all patches and genes,
+and that the scale of spatial interactions matters.
+
+Figure \@ref(fig:top-genes-plot-k) shows the number of patches with residual
+spatial autocorrelation above the threshold for each gene, faceted by
+neighborhood size (k).
+
+```{r}
+top_genes_by_k <- moran_res_k_ok |>
+    dplyr::group_by(k, gene) |>
+    dplyr::summarise(
+        n_patches_above_threshold = sum(delta_i > threshold_by_k$threshold[threshold_by_k$k == unique(k)]), 
+        n_patches_significant = sum(p_adjusted < 0.05),
+        .groups = "drop") |>
+    dplyr::arrange(k, desc(n_patches_above_threshold)) |>
+    dplyr::group_by(k)
+top_genes_by_k |>
+    dplyr::slice_head(n = 5)
+```
+
+```{r top-genes-plot-k, fig.width=10, fig.height=5, fig.cap="Number of patches with residual spatial autocorrelation above the threshold for each gene, faceted by neighborhood size (k). Genes are ordered by the number of patches above the threshold.", fig.align = 'center'}
+#| fig-width: 10
+#| fig-height: 6
+ggplot(
+    top_genes_by_k |> dplyr::filter(n_patches_above_threshold > 0),
+    aes(
+        x = reorder(gene, desc(n_patches_above_threshold)),
+        y = n_patches_above_threshold, fill = as.factor(k)
+    )
+) +
+    geom_bar(stat = "identity", position = "dodge") +
+    facet_grid(k ~ ., labeller = label_both) +
+    geom_text(
+        data = threshold_by_k,
+        aes(label = paste0("Threshold = ", round(threshold, 2)), x = 50, y = 8)
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    scale_y_continuous(breaks = 1:10) +
+    labs(x = "Gene", y = "Number of patches above threshold", fill = "Neighborhood size (k)") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### Visualizing residual spatial structure in patches
+
+To investigate how the spatial structure of Fos residuals changes with
+neighborhood size, we can compute local Moran's I for each of the three
+neighborhood sizes and visualize the results.
+
+```{r moran-local-k}
+# Calculate local Moran's I for Fos residuals with different k values
+moran_local_by_k <- lapply(c(5, 10, 20), function(k) {
+    getMoranLocal(
+        residuals = de_res$residuals[, gene_of_interest, drop = FALSE],
+        xy = spatialCoords(spe)[use, , drop = FALSE],
+        patch = patches,
+        k = k, 
+        inference_method = "ols",
+        df = de_predictors
+    )
+})
+names(moran_local_by_k) <- k_values
+```
+
+Figure \@ref(fig:patch-residuals-k-plot) shows the spatial structure of Fos
+residuals in patch 43 taken as an example across different neighborhood sizes.
+With k = 20 the dilution of the local Moran's I is evident in the top-right
+panel, where the local Moran's I values are lower and more uniform across cells.
+
+```{r patch-residuals-k-plot, fig.cap="Spatial structure of Fos residuals in patch 43 where delta I exceeds the threshold. For each k, the top row shows the spatial distribution of residuals and local Moran's I, bottom row shows the residual–lag quadrants and the Moran scatterplot. In the bottom row, cells with BH-adjusted local p-values < 0.05 have higher opacity.", fig.width = 12, fig.height = 5, message = FALSE}
+#| fig-width: 12
+#| fig-height: 5
+patch_id <- 43
+# For each patch, create a map of the spatial distribution of Fos residuals
+k_plot_list <- list()
+for (k in k_values) {
+    # Get cell coordinates and residuals for the gene of interest
+    moran_local_patch <- moran_local_by_k[[as.character(k)]]
+    moran_local_patch <- moran_local_patch[moran_local_patch$patch == patch_id &
+        moran_local_patch$status == "ok", ]
+
+    p1 <- plotMoranResiduals(
+        data = moran_local_patch,
+        standardize = TRUE,
+        size = 2, alpha = 1,
+        background = coords, polygons = poly_df,
+        background_alpha = 0.7,
+        aspect = "free"
+    ) +
+        scale_fill_gradient2(
+            low = "blue", mid = "white", high = "red",
+            midpoint = 0, limits = c(-2, 6)
+        ) +
+        # Add title and subtitle in the first panel
+        labs(
+            title = paste0("K = ", k, ", Patch ", patch_id),
+            subtitle = paste0(
+                "Observed Moran's I = ",
+                round(moran_res_k_ok$observed[moran_res_k_ok$patch == patch_id &
+                    moran_res_k_ok$gene == gene_of_interest &
+                    moran_res_k_ok$k == k], 3)
+            )
+        )
+
+    p2 <- plotMoranLocal(
+        data = moran_local_patch,
+        standardize = TRUE,
+        size = 2, alpha = 1,
+        background = coords,
+        polygons = poly_df,
+        background_alpha = 0.7,
+        aspect = "free"
+    ) +
+        scale_fill_gradient2(
+            low = "purple", mid = "white", high = "brown",
+            midpoint = 0, limits = c(-9, 15)
+        )
+
+    p3 <- plotMoranQuadrants(
+        data = moran_local_patch,
+        size = 2, alpha = 1,
+        background = coords,
+        polygons = poly_df,
+        background_alpha = 0.7,
+        significance_level = 0.05,
+        aspect = "free"
+    )
+
+    p4 <- plotMoranScatter(
+        data = moran_local_patch,
+        standardize = TRUE,
+        size = 2, alpha = 1,
+        significance_level = 0.05
+    ) +
+        scale_x_continuous(limits = c(-2, 6)) +
+        scale_y_continuous(limits = c(-1.5, 2.5))
+
+    k_plot_list[[paste0("k_", k)]] <- ((p1 | p2) / (p3 | p4)) +
+        plot_layout(widths = c(1, 1), heights = c(1, 1))
+}
+
+patchwork::wrap_plots(k_plot_list, ncol = 3) +
+    plot_layout(widths = 1, guides = "collect") &
+    theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+## Varying the patch size and the neighborhood
+
+We now compare a 3 x 3 grid of patch configurations (`npatches = 50, 100,
+200`) and Moran neighborhood sizes (`k = 5, 10, 20`). For each patch
+configuration, we fit the within-patch models once and evaluate all three
+neighborhood sizes on the same residuals. Changing `npatches` therefore changes
+both the fitted models and the diagnostic graphs, whereas changing `k` within
+a configuration changes only the diagnostic graphs.
+
+The precomputed results are distributed with the package as
+`inst/extdata/moran_patch_neighborhood_grid.rds`. This RDS object contains the
+patch assignments, patch diagnostics, and Moran tables for all nine settings,
+along with the grid parameters, spatial coordinates, inference method, and
+session information.
+It can also be loaded independently of this report using `readRDS()` and
+`system.file("extdata", "moran_patch_neighborhood_grid.rds", package = "SpaceMosaic")`.
+
+The following code documents how to regenerate the object after running the
+preceding analysis.
+
+```{r moran-patch-neighborhood-grid-compute, eval=FALSE}
+npatches_values <- c(50L, 100L, 200L)
+grid_k_values <- c(5L, 10L, 20L)
+patch_seed <- 123L
+grid_xy <- spatialCoords(spe)[use, , drop = FALSE]
+grid_counts <- t(assay(spe, "counts")[, use, drop = FALSE])
+grid_tot <- colSums(assay(spe, "counts")[, use, drop = FALSE])
+
+# Keep patch assignments and diagnostics for subsequent spatial inspection.
+# New fitted residual matrices are used within each iteration, not retained.
+patch_grid_results <- lapply(npatches_values, function(npatches_value) {
+    # Re-use previous results for the 100-patch configuration
+    if (npatches_value == 100L) {
+        patch_result <- patches_res
+        patch_diagnostics <- diagnostics
+        residuals <- de_res$residuals
+        moran_result <- dplyr::filter(moran_res_k, k %in% grid_k_values)
+    } else {
+        set.seed(patch_seed)
+        patch_result <- getPatches(
+            xy = grid_xy,
+            X = X[use],
+            Z = Z[use, , drop = FALSE],
+            npatches = npatches_value,
+            n_iters = 15,
+            log_iters = TRUE
+        )
+        patch_diagnostics <- getPatchDiagnostics(
+            xy = grid_xy,
+            X = X[use],
+            patches = patch_result
+        )
+        fit <- patchDE(
+            y = grid_counts,
+            df = de_predictors,
+            patch = patch_result$patch,
+            method = "hasty",
+            pearson = TRUE,
+            tot = grid_tot,
+            return_residuals = TRUE
+        )
+        residuals <- fit$residuals
+        moran_result <- dplyr::bind_rows(lapply(grid_k_values, function(k_value) {
+            getMoranGlobal(
+                residuals = residuals,
+                xy = grid_xy,
+                patch = patch_result$patch,
+                k = k_value,
+                inference_method = "ols",
+                df = de_predictors
+            )
+        }))
+    }
+    list(
+        patches = patch_result,
+        diagnostics = patch_diagnostics,
+        residuals = residuals[, "Fos", drop = FALSE],
+        moran = dplyr::mutate(moran_result,
+            npatches = npatches_value,
+            delta_i = observed - expected
+        )
+    )
+})
+names(patch_grid_results) <- as.character(npatches_values)
+
+saveRDS(
+    list(
+        patch_grid_results = patch_grid_results,
+        npatches_values = npatches_values,
+        grid_k_values = grid_k_values,
+        patch_seed = patch_seed,
+        grid_xy = grid_xy,
+        inference_method = "ols",
+        session_info = sessionInfo()
+    ),
+    file = file.path(pkgload::pkg_path(), "inst", "extdata",
+        "moran_patch_neighborhood_grid.rds"),
+    compress = "xz"
+)
+```
+
+```{r moran-patch-neighborhood-grid}
+moran_grid <- readRDS(system.file(
+    "extdata", "moran_patch_neighborhood_grid.rds", package = "SpaceMosaic"
+))
+patch_grid_results <- moran_grid$patch_grid_results
+npatches_values <- moran_grid$npatches_values
+grid_k_values <- moran_grid$grid_k_values
+grid_xy <- moran_grid$grid_xy
+
+moran_res_grid <- dplyr::bind_rows(lapply(patch_grid_results, `[[`, "moran"))
+moran_res_grid_ok <- moran_res_grid |>
+    dplyr::filter(status == "ok")
+```
+
+### Summarizing residual spatial autocorrelation
+
+Before comparing distributions, we summarize the realized patch sizes and the
+status of all patch-gene calculations.
+
+Unsurprisingly, the number of cells per patch decreases as the number of patches
+increases. Note that the patch with the fewest cells has 22 cells in the
+200-patch configuration, so all requested neighborhood sizes are available for
+all patches.
+
+```{r moran-grid-diagnostics}
+patch_size_grid <- dplyr::bind_rows(lapply(npatches_values, function(n) {
+    patch_grid_results[[as.character(n)]]$diagnostics$patch_diagnostics |>
+        dplyr::mutate(npatches = n)
+}))
+
+patch_size_grid |>
+    dplyr::group_by(npatches) |>
+    dplyr::summarise(
+        n_realized_patches = dplyr::n(),
+        min_cells = min(n_cells),
+        median_cells = median(n_cells),
+        max_cells = max(n_cells),
+        .groups = "drop"
+    )
+```
+
+As the number of patches increases, the percentage of patch-gene pairs with
+constant residuals (`status = "constant residuals"`) also increases. This is
+expected: smaller patches are more likely to contain no cells with detectable
+expression of a rarely expressed gene, resulting in all-zero residuals. For
+intuition, if a gene is detected in each cell independently with probability
+$p$, the probability of observing zero counts in every cell of a patch
+containing $n$ cells is $(1-p)^n$. For $p = 0.01$, this probability is
+approximately 0.61 for 50 cells and 0.13 for 200 cells. This simplified example
+illustrates the effect of patch size; in real data, expression also depends on
+cell composition and spatial organization.
+
+```{r moran-grid-status}
+moran_res_grid |>
+    dplyr::filter(k == 10) |>
+    dplyr::count(npatches, status, name = "n_patch_gene_pairs") |>
+    dplyr::group_by(npatches) |>
+    dplyr::mutate(pct = 100 * n_patch_gene_pairs / sum(n_patch_gene_pairs))
+
+# Check how many patch-gene pairs have reduced k or complete graphs
+# None in this case:
+# all patches have more than 20 cells, so requested k values are always available
+# moran_res_grid_ok |>
+#   dplyr::group_by(npatches, k) |>
+#   dplyr::summarise(
+#     n_reduced_k = sum(effective_k < k),
+#     n_complete_graph = sum(effective_k == n_cells - 1L),
+#     .groups = "drop"
+#   )
+```
+
+```{r, eval=FALSE}
+# This chunk checks how many patch-gene pairs have all-zero counts, among those
+# with constant residuals. It is not evaluated in the vignette to avoid long
+# computation time.
+grid_counts <- t(assay(spe, "counts")[, use, drop = FALSE])
+constant_pairs <- moran_res_grid |>
+    dplyr::filter(k == 10L, status == "constant residuals")
+
+constant_residuals_summary <- dplyr::bind_rows(
+    lapply(names(patch_grid_results), function(config) {
+        patch <- as.character(
+            patch_grid_results[[config]]$patches$patch
+        )
+
+        pairs <- constant_pairs |>
+            dplyr::filter(npatches == as.integer(config))
+
+        # Index of cells in each patch and genes in each patch
+        cells_by_patch <- split(seq_along(patch), patch)
+        genes_by_patch <- split(pairs$gene, as.character(pairs$patch))
+
+        n_all_zero <- sum(vapply(names(genes_by_patch), function(id) {
+            counts <- grid_counts[
+                cells_by_patch[[id]],
+                genes_by_patch[[id]],
+                drop = FALSE
+            ]
+
+            # Count how many patch-gene pairs have all-zero counts
+            sum(colSums(counts) == 0)
+        }, numeric(1)))
+
+        n_constant <- nrow(pairs)
+
+        data.frame(
+            npatches = as.integer(config),
+            n_constant_pairs = n_constant,
+            pct_all_zero_among_constant = if (n_constant > 0L) {
+                round(100 * n_all_zero / n_constant, 2)
+            } else {
+                NA_real_
+            }
+        )
+    })
+)
+
+constant_residuals_summary
+```
+
+We compare the displacement $\Delta I = I - E(I)$, as in the preceding
+sections. Each distribution pools valid patch-gene pairs within one
+configuration.
+
+First, histograms show the full distributions on common axes. The vertical
+axis is density (shown on a square-root scale), rather than the number of
+pairs, to accommodate the different numbers of pairs across configurations.
+
+```{r moran-grid-density, fig.width=12, fig.height=8, fig.cap="Distributions of global residual Moran displacement across the nine configurations. Histograms use a common bin width and density normalization; the density axis is square-root transformed. Only pairs with status ok are included."}
+#| fig-width: 10
+#| fig-height: 6
+
+ggplot(moran_res_grid_ok, aes(x = delta_i)) +
+    geom_histogram(aes(fill = factor(k), y = after_stat(density)),
+        binwidth = 0.01, boundary = 0, color = "white"
+    ) +
+    facet_grid(k ~ npatches, labeller = label_both) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+    scale_y_sqrt() +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = expression(Delta * I), y = "Density (square-root scale)",
+        fill = "Neighborhood size (k)"
+    )
+```
+
+For a closer comparison of the upper tails, the next figure shows the empirical
+CDF, $F_n(t)$: the fraction of valid patch-gene pairs with $\Delta I \leq t$.
+At the same cumulative fraction, a curve further to the right indicates larger
+Moran displacements. Dashed horizontal guides mark the 90th, 95th, and 99th
+percentiles. The lower panels compare these percentiles directly.
+
+```{r moran-grid-ecdf, fig.cap="Upper-tail comparison of residual Moran displacement. Top panel: empirical CDFs by neighborhood size within each patch configuration, with guides at 90%, 95%, and 99%. Bottom panel: the corresponding empirical quantiles. Larger horizontal values indicate larger residual Moran displacements.", fig.width=10, fig.height=6}
+#| fig-width: 10
+#| fig-height: 6
+
+grid_tail_probs <- c(0.90, 0.95, 0.99)
+
+# type = 1 gives inverse-ECDF quantiles, matching the empirical step curves.
+grid_tail_quantiles <- moran_res_grid_ok |>
+    dplyr::group_by(npatches, k) |>
+    dplyr::reframe(
+        probability = grid_tail_probs,
+        delta_i = as.numeric(quantile(delta_i, grid_tail_probs, type = 1))
+    ) |>
+    dplyr::mutate(
+        percentile = factor(paste0(100 * probability, "%"),
+            levels = c("99%", "95%", "90%")
+        ),
+        k = factor(k, levels = grid_k_values)
+    )
+
+grid_tail_left <- min(
+    quantile(moran_res_grid_ok$delta_i, 0.85, type = 1),
+    grid_tail_quantiles$delta_i
+)
+grid_tail_right <- max(grid_tail_quantiles$delta_i)
+grid_tail_padding <- max(0.005, 0.06 * (grid_tail_right - grid_tail_left))
+grid_tail_xlim <- c(
+    grid_tail_left - grid_tail_padding,
+    grid_tail_right + grid_tail_padding
+)
+
+grid_ecdf_plot <- ggplot(
+    moran_res_grid_ok,
+    aes(x = delta_i, color = factor(k, levels = grid_k_values))
+) +
+    geom_hline(
+        yintercept = grid_tail_probs, linetype = "dashed",
+        color = "grey75", linewidth = 0.4
+    ) +
+    stat_ecdf(linewidth = 0.9) +
+    geom_point(
+        data = grid_tail_quantiles,
+        aes(y = probability), size = 2, show.legend = FALSE
+    ) +
+    facet_grid(~npatches, labeller = label_both, scales = "fixed") +
+    coord_cartesian(xlim = grid_tail_xlim, ylim = c(0.85, 1)) +
+    scale_y_continuous(
+        breaks = c(0.85, 0.90, 0.95, 0.99, 1),
+        labels = function(x) paste0(round(100 * x), "%")
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+        panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank()
+    ) +
+    labs(
+        x = NULL, y = "Cumulative fraction of patch-gene pairs",
+        color = "Neighborhood size (k)",
+        title = "Upper tail of residual spatial autocorrelation"
+    )
+
+grid_quantile_plot <- ggplot(
+    grid_tail_quantiles,
+    aes(x = delta_i, y = percentile, color = k, group = k)
+) +
+    geom_point(
+        size = 3,
+        show.legend = FALSE
+    ) +
+    facet_grid(~npatches, labeller = label_both, scales = "fixed") +
+    coord_cartesian(xlim = grid_tail_xlim) +
+    theme_minimal(base_size = 11) +
+    theme(
+        panel.grid.minor = element_blank(),
+        strip.text = element_blank(), strip.background = element_blank()
+    ) +
+    labs(
+        x = expression(Delta * I), y = "Empirical percentile",
+        color = "Neighborhood size (k)"
+    )
+
+(grid_ecdf_plot / grid_quantile_plot) +
+    patchwork::plot_layout(heights = c(2.3, 1), guides = "collect") &
+    theme(legend.position = "bottom")
+```
+
+The following table complements the plots with the median and upper quantiles
+of each distribution.
+
+```{r moran-grid-summary}
+moran_grid_summary <- moran_res_grid_ok |>
+    dplyr::group_by(npatches, k) |>
+    dplyr::summarise(
+        n_valid_pairs = dplyr::n(),
+        median_delta_i = median(delta_i),
+        p90_delta_i = quantile(delta_i, 0.90, type = 1),
+        p95_delta_i = quantile(delta_i, 0.95, type = 1),
+        p99_delta_i = quantile(delta_i, 0.99, type = 1),
+        .groups = "drop"
+    )
+moran_grid_summary
+```
+
+### Concordance of the top patch-gene pairs
+
+We can examine the consistency of the top patch-gene pairs across different k
+for 50, 100, and 200 patches. The concordance-at-the-top (CAT) plot is used
+again to compare the rankings.
+
+```{r moran_k_grid_ranked}
+moran_k_grid_ranked <- moran_res_grid_ok |>
+    dplyr::group_by(npatches, k) |>
+    dplyr::arrange(desc(delta_i), .by_group = TRUE) |>
+    dplyr::mutate(rank = dplyr::row_number()) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(pair_id = paste0(patch, "_", gene)) |>
+    dplyr::select(npatches, k, pair_id, rank, delta_i)
+```
+
+In \@ref(fig:moran-k-grid-cat), the relative pattern of concordance is
+consistent across patch configurations: comparisons between adjacent
+neighborhood sizes show greater overlap than the comparison between k = 5 and
+k = 20. However, for each comparison, the proportion of shared pairs decreases
+as the number of patches increases, even when considering the same top fraction
+(1%) of valid patch-gene pairs. One possible explanation is that fitting the
+model within smaller, more homogeneous patches absorbs part of the broader
+spatial structure, weakening the residual signal and making the top-ranked sets
+less distinct.
+
+```{r moran-k-grid-cat, fig.width=10, fig.height=6, fig.cap="Concordance at the top between rankings obtained with k = 5, 10, 20 for each patch configuration. Each curve shows the proportion of shared patch-gene pairs among the first m positions of two rankings."}
+#| fig-width: 10
+#| fig-height: 6
+ranked_lists_grid <- split(moran_k_grid_ranked$pair_id, list(moran_k_grid_ranked$npatches, moran_k_grid_ranked$k))
+
+# Combination are meaningful only within the same npatches configuration
+npatches_comparisons <- lapply(npatches_values, function(n) {
+    pairs <- combn(grid_k_values, 2, simplify = FALSE)
+    lapply(pairs, function(ks) {
+        a <- ranked_lists_grid[[paste0(n, ".", ks[1])]]
+        b <- ranked_lists_grid[[paste0(n, ".", ks[2])]]
+        # choose a data drive depth for the CAT plot
+        # e.g. 1% of the number of valid patch-gene pairs
+        depths <- seq_len(floor(0.01 * min(length(a))))
+        data.frame(
+            depth = depths,
+            concordance = vapply(depths, function(m) {
+                length(intersect(a[seq_len(m)], b[seq_len(m)])) / m
+            }, numeric(1)),
+            comparison = paste0("k = ", ks[1], " vs ", ks[2]),
+            npatches = n
+        )
+    })
+})
+
+ggplot(
+    dplyr::bind_rows(unlist(npatches_comparisons, recursive = FALSE)),
+    aes(x = depth, y = concordance, color = comparison)
+) +
+    geom_line() +
+    scale_y_continuous(
+        limits = c(0, 1),
+        labels = function(x) paste0(round(100 * x), "%")
+    ) +
+    facet_grid(~npatches, labeller = label_both, scales = "free_x") +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = "Number of top-ranked patch-gene pairs (m)",
+        y = "Shared pairs / m", color = NULL
+    )
+```
+
+### Patch and gene level summaries
+
+For each patch configuration, we can identify the patches and genes with the
+largest number of residual spatial autocorrelations above the threshold.
+
+As expected, the threshold decreases as the number of patches increases, in line
+of what we observed in \@ref(fig:moran-grid-density). The upper tail of the
+distribution is shorter for larger numbers of patches, which leads to a lower
+threshold.
+
+```{r}
+threshold_by_grid <-
+    moran_res_grid_ok |>
+    dplyr::group_by(npatches, k, patch) |>
+    dplyr::summarise(max_delta_i = max(delta_i), .groups = "drop") |>
+    dplyr::group_by(npatches, k) |>
+    dplyr::summarise(threshold = median(max_delta_i), .groups = "drop")
+threshold_by_grid
+```
+
+As the patch identifiers are not consistent across configurations of different
+sizes, we summarize the number of genes above the threshold for each patch
+within each `npatches` configuration in \@ref(fig:top-patches-plot-grid).
+
+```{r top-patches-plot-grid, fig.width=20, fig.height=7, fig.cap="Number of genes with residual spatial autocorrelation above the threshold for each patch, faceted by neighborhood size (k) and number of patches. Patches are ordered by the number of genes above the threshold within each patch size configuration.", fig.align = 'center'}
+#| fig-width: 20
+#| fig-height: 10
+top_patches_by_k_grid <- moran_res_grid_ok |>
+    dplyr::group_by(npatches, k, patch) |>
+    dplyr::summarise(n_genes_above_threshold = sum(delta_i > threshold_by_grid$threshold[threshold_by_grid$npatches == unique(npatches) & threshold_by_grid$k == unique(k)]), .groups = "drop") |>
+    dplyr::arrange(npatches, k, desc(n_genes_above_threshold)) |>
+    dplyr::group_by(npatches, k)
+
+ggplot(
+    top_patches_by_k_grid |> dplyr::filter(n_genes_above_threshold > 0),
+    aes(
+        x = tidytext::reorder_within(patch, desc(n_genes_above_threshold), npatches),
+        y = n_genes_above_threshold, fill = as.factor(k)
+    )
+) +
+    tidytext::scale_x_reordered() +
+    geom_col() +
+    facet_grid(k ~ npatches, labeller = label_both, scales = "free_x", space = "free") +
+    geom_text(
+        data = threshold_by_grid, aes(x = 30, y = 20, label = paste0("Threshold = ", round(threshold, 2))),
+        inherit.aes = FALSE, hjust = 1.05, vjust = 1.2
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(x = "Patch", y = "Number of genes above threshold", fill = "Neighborhood size (k)") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+The larger numbers of genes above threshold for k = 20 and 200 patches should be
+interpreted in light of the lower cutoff
+(`r round(threshold_by_grid$threshold[threshold_by_grid$npatches == 200 & threshold_by_grid$k == 20], 2)`,
+compared with
+`r round(threshold_by_grid$threshold[threshold_by_grid$npatches == 50 & threshold_by_grid$k == 20], 2)`
+for `k = 20` and 50 patches). Because the threshold is based on patch-specific maxima, a
+shorter upper tail can lower the cutoff and allow genes with smaller $\Delta I$
+values to exceed it. For illustration, a value decreasing from 0.20 to 0.15
+would move from below the 50-patch cutoff to above the 200-patch cutoff. Thus, more genes above the
+configuration-specific threshold do not necessarily indicate stronger residual
+spatial autocorrelation.
+
+Figure \@ref(fig:top-genes-plot-grid) shows, the number of patches with residual
+spatial autocorrelation above the threshold for the genes (top 10 for
+visualization) within each patch size configuration, faceted by neighborhood
+size (k) and number of patches.
+
+```{r top-genes-plot-grid, fig.width=20, fig.height=7, fig.cap="Number of patches with residual spatial autocorrelation above the threshold for each gene, faceted by neighborhood size (k) and number of patches. Genes are ordered by the number of patches above the threshold within each patch size configuration.", fig.align = 'center'}
+#| fig-width: 7
+#| fig-height: 6
+top_genes_by_k_grid <- moran_res_grid_ok |>
+    dplyr::group_by(npatches, k, gene) |>
+    dplyr::summarise(n_patches_above_threshold = sum(delta_i > threshold_by_grid$threshold[threshold_by_grid$npatches == unique(npatches) & threshold_by_grid$k == unique(k)]), .groups = "drop") |>
+    dplyr::arrange(npatches, k, desc(n_patches_above_threshold)) |>
+    dplyr::group_by(npatches, k)
+top_genes_by_k_grid |>
+    dplyr::slice_head(n = 5)
+
+# Show the first 10 genes for each configuration, ordered by the number of patches above threshold
+ggplot(
+    top_genes_by_k_grid |> dplyr::slice_head(n = 10),
+    aes(
+        x = tidytext::reorder_within(gene, desc(n_patches_above_threshold), npatches),
+        y = n_patches_above_threshold, fill = as.factor(k)
+    )
+) +
+    tidytext::scale_x_reordered() +
+    geom_col() +
+    facet_grid(k ~ npatches, labeller = label_both, scales = "free_x", space = "free") +
+    geom_text(
+        data = threshold_by_grid, aes(x = 10, y = 20, label = paste0("Threshold = ", round(threshold, 2))),
+        inherit.aes = FALSE, hjust = 1.05, vjust = 1.2
+    ) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(x = "Gene", y = "Number of patches above threshold", fill = "Neighborhood size (k)") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### Fos residual spatial autocorrelation across spatial scales
+
+We return to Fos to examine whether the regions with elevated residual spatial
+autocorrelation remain recognizable across patch configurations and
+neighborhood sizes. First, we compare the distribution of $\Delta I$ across
+patches for each of the nine settings. 
+
+From \@ref(fig:moran-grid-fos-boxplot), we see that the median $\Delta I$ gets 
+smaller as the number of patches increases.
+
+```{r moran-grid-fos-boxplot, fig.width=10, fig.height=4, fig.cap="Residual Moran displacement for Fos across the nine configurations. Each point represents one patch; boxplots summarize the valid results within each configuration."}
+#| fig-width: 8
+#| fig-height: 4
+fos_moran_grid <- moran_res_grid |>
+    dplyr::filter(gene == "Fos") |>
+    dplyr::mutate(
+        patch = as.character(patch),
+        k = factor(k, levels = grid_k_values)
+    )
+
+ggplot(
+    dplyr::filter(fos_moran_grid, status == "ok"),
+    aes(x = k, y = delta_i)
+) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_boxplot(width = 0.55, outlier.shape = NA, fill = "grey95") +
+    geom_point(aes(color = k, alpha = !is.na(p_adjusted) & p_adjusted < 0.05),
+        size = 1.2,
+        position = position_jitter(width = 0.15, height = 0, seed = 123),
+        show.legend = TRUE
+    ) +
+    scale_alpha_manual(
+        values = c("FALSE" = 0.2, "TRUE" = 1),
+        labels = c("FALSE" = "Not significant / not tested", "TRUE" = "Significant"),
+        na.value = 0.2
+    ) +
+    facet_grid(~ npatches, labeller = label_both) +
+    theme_minimal() +
+    guides(
+        color = "none",
+        alpha = guide_legend(title = "BH-adjusted p < 0.05")
+    ) +
+    labs(
+        x = "Neighborhood size (k)", y = expression(Delta * I),
+        title = "Fos residual spatial autocorrelation"
+    )
+```
+
+We then map the same results onto the tissue in \@ref(fig:moran-grid-fos-map).
+Columns show the patch configurations and rows show the neighborhood sizes, with
+a common color scale throughout. Comparing the same tissue regions allows us to
+assess whether the elevated values persist, become more localized, or attenuate
+as the spatial scale changes.
+
+```{r moran-grid-fos-polygons}
+# Construct each configuration's polygons once, then annotate them for each k.
+fos_grid_polygons <- dplyr::bind_rows(lapply(npatches_values, function(n) {
+    polygons <- getPatchPolys(
+        xy = grid_xy,
+        patch = patch_grid_results[[as.character(n)]]$patches$patch
+    )
+    polygons$patch <- as.character(polygons$patch)
+
+    dplyr::bind_rows(lapply(grid_k_values, function(k_value) {
+        annotations <- fos_moran_grid |>
+            dplyr::filter(npatches == n, as.character(k) == as.character(k_value)) |>
+            dplyr::transmute(
+                patch,
+                delta_i = ifelse(status == "ok", delta_i, NA_real_),
+                p_adjusted = ifelse(status == "ok", p_adjusted, NA_real_)
+            )
+
+        dplyr::left_join(polygons, annotations, by = "patch") |>
+            dplyr::mutate(npatches = n, k = k_value)
+    }))
+})) |>
+    dplyr::mutate(k = factor(k, levels = grid_k_values))
+
+fos_fill_limits <- range(c(
+    0, fos_moran_grid$delta_i[fos_moran_grid$status == "ok"]
+), na.rm = TRUE)
+```
+
+```{r moran-grid-fos-map, fig.width=10, fig.height=10, fig.cap="Spatial distribution of Fos residual Moran displacement. Columns show the requested number of patches and rows show k. All panels share the same spatial extent and color scale. Solid patch outlines indicate BH-adjusted global p-values < 0.05; dotted outlines indicate non-significant tests."}
+#| fig-width: 10
+#| fig-height: 10
+fos_grid_map <- ggplot() +
+    geom_point(
+        data = coords, aes(x = x, y = y),
+        color = "grey90", size = 0.15
+    ) +
+    geom_polygon(
+        data = fos_grid_polygons,
+        aes(x = x, y = y, group = patch, fill = delta_i, 
+            linetype = p_adjusted < 0.05),
+        color = "black", linewidth = 0.15
+    ) +
+    facet_grid(k ~ npatches, labeller = label_both) +
+    scale_fill_gradient2(
+        low = "blue", mid = "white", high = "red",
+        midpoint = 0, limits = fos_fill_limits,
+        na.value = "grey75"
+    ) +
+    scale_linetype_manual(values = c("FALSE" = "dotted", "TRUE" = "solid")) +
+    coord_fixed() +
+    theme_void() +
+    theme(
+        legend.position = "bottom",
+        strip.text = element_text(size = 11)
+    ) +
+    labs(
+        title = "Fos residual spatial autocorrelation across spatial scales",
+        fill = expression(Delta * I)
+    ) + 
+    guides(linetype = guide_legend(
+        override.aes = list(fill = "white", color = "black", size = 1)))
+
+fos_grid_map
+```
+
+In \@ref(fig:moran-grid-fos-zoom) we zoom into the patch with the largest Fos
+residual spatial autocorrelation for npatches = 50 and k = 10. We reuse the
+global map and its color scale, adding each patch's $\Delta I$ at its centroid.
+
+```{r moran-grid-fos-zoom, fig.width=10, fig.height=10, fig.cap="Zoom into the patch with the largest Fos residual spatial autocorrelation for npatches = 50 and k = 10. The patch is outlined in black, and each patch's Delta I is shown at its centroid."}
+#| fig-width: 10
+#| fig-height: 10
+# Get the patch with the largest Fos delta I for npatches = 50 and k = 10
+fos_patch_of_interest <- fos_moran_grid |>
+    dplyr::filter(npatches == 50, k == 10, status == "ok") |>
+    dplyr::slice_max(delta_i, n = 1, with_ties = FALSE) |>
+    dplyr::pull(patch)
+
+# Get the polygon
+reference_polygon <- fos_grid_polygons |>
+    dplyr::filter(npatches == 50, k == 10, patch == fos_patch_of_interest) |>
+    dplyr::select(x, y)
+
+# Get the range of polygon's coordinates and add a small margin for zooming
+fos_zoom_x <- range(reference_polygon$x) + c(-50, 50)
+fos_zoom_y <- range(reference_polygon$y) + c(-50, 50)
+
+# Calculate the centroids of each patch for annotation
+fos_centroids <- fos_grid_polygons |>
+    dplyr::filter(is.finite(delta_i)) |>
+    dplyr::group_by(npatches, k, patch, delta_i) |>
+    dplyr::summarise(x = mean(x), y = mean(y), .groups = "drop")
+
+fos_grid_map +
+    geom_text(
+        data = fos_centroids,
+        aes(x = x, y = y, label = round(delta_i, 2)),
+        size = 3, na.rm = TRUE
+    ) +
+    coord_fixed(
+        xlim = fos_zoom_x, ylim = fos_zoom_y
+    ) +
+    geom_polygon(
+        data = reference_polygon,
+        aes(x = x, y = y),
+        color = "black", linewidth = 0.5, fill = NA
+    ) +
+    labs(title = "Fos residual spatial autocorrelation: region of interest")
+```
+
+In \@ref(fig:moran-grid-fos-local) we show residual–lag quadrants
+in the same region. The color of each cell indicates its Moran's scatterplot quadrant, and the
+opacity of the cell indicates whether its local Moran's I is significant. The
+patches are outlined in black, with solid lines for patches with significant
+global Moran's I. Each patch's $\Delta I$ is shown at its centroid.
+
+Global tests use the positive alternative (`"greater"`), whereas local tests
+are two-sided and can identify either concordance or discordance. BH correction
+is applied separately to each configuration and to the global and local analyses:
+all patch-gene tests for the global analysis, and all Fos cell-level tests for
+the local analysis. Significant cells need not belong to a significant patch.
+
+```{r moran-grid-fos-local, fig.width=10, fig.height=10, fig.cap="Residual–lag quadrants for Fos residuals in the region of interest. Columns show the requested number of patches and rows show k. Global Delta I values are shown at each patch's centroid. Cells are colored by their Moran's scatterplot quadrant. Full opacity and solid lines are used for cells and patches with significant local Moran's I or Global Moran's I respectively (Adjusted p < 0.05)."}
+#| fig-width: 10
+#| fig-height: 10
+
+# Compute local Moran's I for all Fos cells before displaying the region of interest
+fos_local_grid <- dplyr::bind_rows(lapply(npatches_values, function(n) {
+    dplyr::bind_rows(lapply(grid_k_values, function(k_value) {
+        getMoranLocal(
+            residuals = patch_grid_results[[as.character(n)]]$residuals[, "Fos", drop = FALSE],
+            xy = grid_xy,
+            patch = patch_grid_results[[as.character(n)]]$patches$patch,
+            k = k_value, 
+            inference_method = "ols",
+            df = de_predictors,
+            verbose = FALSE
+        ) |>
+            dplyr::mutate(npatches = n, k = factor(k, levels = grid_k_values))
+    }))
+}))
+
+ggplot() +
+    geom_point(data = coords, aes(x = x, y = y), color = "grey90", size = 0.15) +
+    geom_point(
+        data = fos_local_grid,
+        aes(x = x, y = y, fill = quadrant,
+            alpha = !is.na(p_adjusted) & p_adjusted < 0.05),
+        shape = 21, color = "grey30", stroke = 0.15, size = 2
+    ) +
+    geom_polygon(
+        data = fos_grid_polygons, aes(x = x, y = y, group = patch, linetype = p_adjusted < 0.05),
+        fill = NA, color = "black", linewidth = 0.2
+    ) +
+    geom_polygon(
+        data = reference_polygon, aes(x = x, y = y),
+        fill = NA, color = "black", linewidth = 0.5
+    ) +
+    geom_text(
+        data = fos_centroids, aes(x = x, y = y, label = round(delta_i, 2)), size = 3
+    ) +
+    facet_grid(k ~ npatches, labeller = label_both) +
+    scale_fill_manual(
+        values = c("High-High" = "#D73027", "Low-Low" = "#4575B4", 
+            "High-Low" = "#FDAE61", "Low-High" = "#66C2A5"),
+        na.value = "grey75"
+    ) +
+    scale_alpha_manual(
+        values = c("FALSE" = 0.2, "TRUE" = 1),
+        labels = c("FALSE" = "Not significant / not tested", "TRUE" = "Significant"),
+        na.value = 0.2
+    ) +
+    scale_linetype_manual(
+        values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = c("FALSE" = "Not significant", "TRUE" = "Significant")
+    ) +
+    coord_fixed(xlim = fos_zoom_x, ylim = fos_zoom_y) +
+    theme_void() +
+    theme(
+        legend.position = "bottom", 
+        legend.direction = "vertical"
+    ) +
+    labs(
+        title = "Fos residual–lag quadrants: region of interest",
+        fill = "Residual–lag quadrant",
+        alpha = "Local BH-adjusted p < 0.05",
+        linetype = "Global BH-adjusted p < 0.05"
+    )
+```
+
+Interestingly, the number of cells with significant local Moran's I reduces as 
+the number of patches increases, even when considering the same neighborhood 
+size. This is consistent with the observation that the median $\Delta I$ 
+decreases as the number of patches increases. This is compatible with
+smaller-patch regressions absorbing broader spatial structure, although changes
+in the graph and test power may also contribute.
+
+## Main findings {-}
+
+- **Main result.** Larger neighborhoods and more, smaller patches attenuate
+  upper-tail $\Delta I$ here. Top-ranked patch-gene pairs are less concordant
+  across neighborhood sizes as the number of patches increases.
+- **Interpretive limit.** Lower residual autocorrelation does not establish a
+  better model: smaller patches also have fewer cells and more non-testable
+  pairs. Changing the partition changes the regressions; changing `k` changes
+  only the diagnostic graph. Configuration-specific screening counts are not
+  directly comparable measures of improvement.
+- **Next step.** Identify patterns that persist in the same tissue regions across
+  settings, comparing $\Delta I$ on common scales and reporting testable-pair
+  coverage. Treat scale-sensitive candidates as requiring further investigation.
+
+# Moran's I and effect size
+
+Here, we investigate the relationship between the estimated association of 
+immune cell proximity with gene expression and the spatial autocorrelation 
+remaining in the model residuals, quantified by Moran’s I.
+
+Then, we explore whether adding covariates that describe the spatial context, 
+such as distance to biological structures, reduces residual spatial 
+autocorrelation and changes the estimated association between immune cell 
+proximity and gene expression.
+
+Finally, we examine how these relationships vary across different patch sizes
+and neighborhood sizes.
+
+## Comparing effect size and residual spatial autocorrelation
+
+First we extract all the relevant information from DE results 
+(i.e., effect size estimates and p-values) and join it with the Moran's I 
+results.
+
+```{r}
+# Extract effect size estimates and p-values from DE results
+est_values <- as.data.frame.table(de_res$de$X$ests, responseName = "estimates") |>
+    dplyr::rename(gene = Var1, patch = Var2)
+p_values <- as.data.frame.table(de_res$de$X$pvals, responseName = "p_value_est") |>
+    dplyr::rename(gene = Var1, patch = Var2)
+stats <- dplyr::left_join(est_values, p_values, by = c("gene", "patch")) |>
+    dplyr::mutate(p_adjusted_est = p.adjust(p_value_est, method = "BH"))
+# Join Moran's I results with DE results for each patch-gene pair
+moran_res_ok_stats <- moran_res_ok |> 
+    dplyr::left_join(stats, by = c("gene", "patch"))
+```
+
+In \@ref(fig:volcano-plot), we visualize the relationship between effect size
+estimates and BH-adjusted p-values for the association between immune cell
+proximity and gene expression. Each point represents a patch-gene pair, colored
+by the magnitude of residual spatial autocorrelation (Delta I). Significant
+associations are above the dashed lines, and patch-gene pairs with significant
+residual spatial autocorrelation (BH-adjusted p < 0.05) are outlined in black. 
+
+```{r volcano-plot, fig.cap="Volcano plot of effect size estimates and BH-adjusted p-values for the association between immune cell proximity and gene expression. Each point represents a patch-gene pair, colored by the magnitude of residual spatial autocorrelation (Delta I). Significant associations are above the dashed lines, patch-gene pairs with signfificant residual spatial autocorrelation (BH-adjusted p < 0.05) are outlined in black.", fig.width=12, fig.height=8}
+#| fig-width: 12
+#| fig-height: 8
+ggplot(moran_res_ok_stats, aes(x = estimates, y = -log10(p_adjusted_est))) +
+    geom_point(aes(fill = delta_i, color = p_adjusted < 0.05), shape = 21, size = 3) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey50") +
+    annotate(geom = "text", label = "p-adjusted < 0.05", x = 2, y = -log10(0.05), size = 3, color = "black", vjust = -0.5) +
+    annotate(geom = "text", label = "Not Significant", x = 2, y = -log10(0.05), size = 3, color = "black", vjust = 1.5) +
+    ggrepel::geom_text_repel(
+        data = dplyr::filter(moran_res_ok_stats, p_adjusted_est < 0.05),
+        aes(label = paste0(gene, " - ", patch), color = p_adjusted < 0.05), size = 3, max.overlaps = 20
+    ) +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+    scale_color_manual(values = c("FALSE" = "grey50", "TRUE" = "black")) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(
+        x = "Estimate (effect size)", y = "-log10(BH-adjusted p-value)",
+        color = expression(Delta * I > 0 (Adj.p < 0.05)), fill = expression(Delta * I)
+    )
+```
+
+To better characterize the significantly associated patch-gene pairs with 
+significant residual spatial autocorrelation, we can examine the relationship 
+between BH-adjusted p-values for both effect size estimates and residual spatial autocorrelation (Delta I). 
+In \@ref(fig:pp-plot), each point represents a patch-gene pair, colored by
+its significance quadrant: green for Association + / Moran -, red for
+Association + / Moran +, orange for Association - / Moran + and grey for
+Association - / Moran -. Here + and - indicate whether the adjusted p-value
+is below the cutoff, not the sign of the coefficient. `plotMoranPP()` joins
+the DE and global Moran results and applies BH correction to the complete DE coefficient table before
+selecting valid matched pairs. Moran p-values must already be available; the
+default descriptive Moran calculation alone cannot populate this plot.
+
+```{r pp-plot, fig.cap="Scatter plot of BH-adjusted p-values for effect size estimates and residual Moran's I. Each point represents a patch-gene pair, colored by its significance quadrant (+ means adjusted p < 0.05, not a positive coefficient). Patch-gene pairs with significant associations and significant residual spatial autocorrelation are in the top right quadrant. Significant associations without residual spatial autocorrelation are in the top left quadrant. Not significant associations with residual spatial autocorrelation are in the bottom right quadrant. Not significant association without residual spatial autocorrelation are in the bottom left quadrant.", fig.width=15, fig.height=6}
+#| fig-width: 15
+#| fig-height: 6
+plotMoranPP(de_res, moran_res, predictor = "X")
+```
+
+Patch-gene pairs with significant associations and significant residual spatial 
+autocorrelation are in the top right quadrant. For these pairs, the effect size 
+estimate may be confounded by spatial structure (False positives). On the other 
+hand, patch-gene pairs without a significant effect size estimate but with 
+significant residual spatial autocorrelation are in the bottom right quadrant. 
+For these pairs, the effect size estimate may be attenuated by spatial structure 
+(False negatives).
+
+## Gene overview in a region of interest
+
+*Cldn4* is a protein-coding gene that encodes a tight junction protein regulating 
+ion and solute movement between epithelial cells. It is predominantly expressed 
+in the luminal surface epithelium rather than the crypt base.
+
+As pointed out in \@ref(fig:volcano-plot), *Cldn4* has a negative association 
+with immune cell proximity in patch 76, and the residuals of this patch-gene 
+pair have significant spatial autocorrelation.
+
+```{r gene-patch-overview, fig.width=12, fig.height=8, fig.cap="Spatial distribution of Cldn4 expression and immune cell proximity in patch 76. Panel A shows the spatial distribution of Cldn4 log-expression. Panel B shows the X value of each cell (i.e., the number of immune cells in the 100-nearest neighbors of the cell), immune cells colored in green. Panel C shows the residuals spatial correlation with cells colored by local Moran's I quandrants and patches having significant residual spatial autocorrelation outlined in solid black and non-significant patches outlined in dotted black. The Delta I value for each patch is shown at its centroid. Panel D shows the relationship between Cldn4 expression and immune cell proximity (X) for patch 76 and its sorroundings. Patches with significant associations are outlined in solid black and non-significant patches are outlined in dotted black."}
+# 1. Parameters -------------------------------------------------------------
+gene_of_interest <- "Cldn4"
+patch_of_interest <- 76
+expression_assay <- "counts"
+local_k <- 10
+significance_level <- 0.05
+zoom_margin_x <- c(-100, 100)
+zoom_margin_y <- c(-100, 100)
+
+cell_point_size <- 3
+immune_point_size <- 2
+background_point_size <- 0.5
+immune_color <- "green4"
+fibroblast_color <- "brown"
+quadrant_colors <- c(
+    "High-High" = "#D73027", "Low-Low" = "#4575B4",
+    "High-Low" = "#FDAE61", "Low-High" = "#66C2A5"
+)
+significance_labels <- c(
+    "FALSE" = "Not significant / not tested", "TRUE" = "Significant"
+)
+significance_title <- paste0("BH-adjusted p < ", significance_level)
+
+# 2. Data and annotations ---------------------------------------------------
+stopifnot(
+    gene_of_interest %in% rownames(spe),
+    gene_of_interest %in% colnames(de_res$residuals)
+)
+
+# All three columns follow the same cell order as spe.
+focus_cells <- data.frame(
+    spatialCoords(spe),
+    cell_type = as.character(spe$tier1),
+    expression = as.numeric(assay(spe, expression_assay)[gene_of_interest, ]),
+    immune_neighbors = as.numeric(X)
+)
+focus_epithelial <- focus_cells[use, , drop = FALSE]
+focus_immune <- focus_cells |>
+    dplyr::filter(cell_type == "Immune")
+focus_fibroblast <- focus_cells |>
+    dplyr::filter(cell_type == "Fibroblast")
+
+# Keep the original adjustment families and use distinct names for both tests.
+focus_patch_data <- moran_res_ok |>
+    dplyr::filter(gene == gene_of_interest) |>
+    dplyr::transmute(
+        patch = as.character(patch), delta_i,
+        moran_p_adjusted = p_adjusted
+    ) |>
+    dplyr::full_join(
+        stats |>
+            dplyr::filter(gene == gene_of_interest) |>
+            dplyr::transmute(
+                patch = as.character(patch), estimates,
+                model_p_adjusted = p_adjusted_est
+            ),
+        by = "patch"
+    ) |>
+    dplyr::mutate(
+        moran_significant = !is.na(moran_p_adjusted) &
+            moran_p_adjusted < significance_level,
+        model_significant = !is.na(model_p_adjusted) &
+            model_p_adjusted < significance_level
+    )
+
+focus_polygons <- getPatchPolys(
+    xy = spatialCoords(spe)[use, , drop = FALSE],
+    patch = patches,
+    patch_data = focus_patch_data
+) |>
+    dplyr::mutate(
+        moran_significant = dplyr::coalesce(moran_significant, FALSE),
+        model_significant = dplyr::coalesce(model_significant, FALSE)
+    )
+
+focus_polygon <- focus_polygons |>
+    dplyr::filter(patch == as.character(patch_of_interest))
+if (nrow(focus_polygon) == 0L) {
+    stop("The selected patch has no polygon. Check patch_of_interest.")
+}
+focus_xlim <- range(focus_polygon$x) + zoom_margin_x
+focus_ylim <- range(focus_polygon$y) + zoom_margin_y
+
+focus_local <- getMoranLocal(
+    residuals = de_res$residuals[, gene_of_interest, drop = FALSE],
+    xy = spatialCoords(spe)[use, , drop = FALSE],
+    patch = patches,
+    k = local_k,
+    inference_method = "ols",
+    df = de_predictors,
+    p_adjust_method = "BH",
+    adjustment_scope = "global",
+    verbose = TRUE
+) |>
+    dplyr::mutate(
+        local_significant = !is.na(p_adjusted) &
+            p_adjusted < significance_level
+    )
+
+focus_centroids <- focus_polygons |>
+    dplyr::group_by(patch) |>
+    dplyr::summarise(x = mean(x), y = mean(y), .groups = "drop") |>
+    dplyr::left_join(
+        dplyr::select(focus_patch_data, patch, delta_i), by = "patch"
+    )
+
+# Shared map elements; these do not modify coords or poly_df used elsewhere.
+focus_base <- ggplot() +
+    geom_point(
+        data = focus_cells, aes(x = x, y = y),
+        size = background_point_size, color = "grey80"
+    ) +
+    coord_fixed(xlim = focus_xlim, ylim = focus_ylim) +
+    theme_void() +
+    theme(legend.position = "right")
+
+focus_immune_layer <- geom_point(
+    data = focus_immune, aes(x = x, y = y),
+    color = immune_color, size = immune_point_size
+)
+focus_fibroblast_layer <- geom_point(
+    data = focus_fibroblast, aes(x = x, y = y),
+    color = fibroblast_color, size = immune_point_size
+)
+focus_outline <- geom_polygon(
+    data = focus_polygons, aes(x = x, y = y, group = patch),
+    fill = NA, color = "black", linewidth = 0.5
+)
+focus_line_guide <- guides(
+    linetype = guide_legend(
+        override.aes = list(fill = "white", color = "black", linewidth = 1)
+    )
+)
+
+# 3. Plots -----------------------------------------------------------------
+p_expression <- focus_base +
+    geom_point(
+        data = focus_epithelial,
+        aes(x = x, y = y, fill = log1p(expression)),
+        size = cell_point_size, shape = 21
+    ) +
+    # focus_immune_layer +
+    # focus_fibroblast_layer +
+    focus_outline +
+    scale_fill_gradient(
+        low = "white", high = "red",
+        name = paste0("log1p(", gene_of_interest, ")")
+    ) +
+    labs(title = "Gene expression")
+
+p_neighbors <- focus_base +
+    geom_point(
+        data = focus_epithelial,
+        aes(x = x, y = y, fill = immune_neighbors),
+        size = cell_point_size, shape = 21
+    ) +
+    focus_immune_layer +
+    focus_outline +
+    scale_fill_gradient(low = "white", high = "red", name = "Immune neighbors") +
+    labs(title = "Immune cell neighborhood")
+
+p_local_moran <- focus_base +
+    geom_point(
+        data = focus_local,
+        aes(x = x, y = y, fill = quadrant, alpha = local_significant),
+        size = cell_point_size, shape = 21
+    ) +
+    # focus_immune_layer +
+    geom_polygon(
+        data = focus_polygons,
+        aes(x = x, y = y, group = patch, linetype = moran_significant),
+        fill = NA, linewidth = 1, color = "black"
+    ) +
+    geom_text(
+        data = focus_centroids, aes(x = x, y = y, label = round(delta_i, 2)),
+        size = 4, na.rm = TRUE
+    ) +
+    scale_fill_manual(
+        values = quadrant_colors, na.value = "grey75", name = "Quadrant"
+    ) +
+    scale_linetype_manual(
+        values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = significance_labels,
+        name = paste0("Global Moran's I\n", significance_title)
+    ) +
+    scale_alpha_manual(
+        values = c("FALSE" = 0.2, "TRUE" = 1),
+        labels = significance_labels,
+        name = paste0("Local Moran's I\n", significance_title)
+    ) +
+    focus_line_guide +
+    labs(title = "Residual spatial structure", subtitle = "Labels: patch Delta I")
+
+p_estimates <- focus_base +
+    geom_polygon(
+        data = focus_polygons,
+        aes(x = x, y = y, group = patch,
+            linetype = model_significant, fill = estimates),
+        color = "black", linewidth = 1
+    ) +
+    # focus_immune_layer +
+    scale_fill_gradient2(
+        low = "blue", mid = "white", high = "red", midpoint = 0,
+        na.value = "grey75", name = "Estimate"
+    ) +
+    scale_linetype_manual(
+        values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = significance_labels, name = significance_title
+    ) +
+    focus_line_guide +
+    labs(title = "Association with immune neighbors")
+
+# 4. Assemble the overview --------------------------------------------------
+patchwork::wrap_plots(
+    p_expression, p_neighbors, p_local_moran, p_estimates, ncol = 2
+) +
+    patchwork::plot_annotation(
+        title = paste0(gene_of_interest, " — region around patch ", patch_of_interest),
+        tag_levels = "A"
+    )
+```
+
+At a closer inspection, panel A seems to visually confirm that *Cldn4* is more 
+expressed in the luminal surface epithelium. Panel B shows that immune 
+cells tend to be located deeper, towards the villus axis. This could represent a 
+confounding factor, as the negative association between *Cldn4* and immune cell 
+proximity may be driven by the spatial structure of the tissue rather than a 
+true biological relationship. This could have effects on both the estimates and 
+the residual spatial autocorrelation.
+
+A possible solution is to enrich the model with covariates that take into 
+account the spatial context of each cell. 
+
+
+## Enrich the model
+
+To avoid confounding due to spatial structure, we can enrich the model with 
+covariates that describe the spatial context of each cell. For example, we can 
+include the distance to the nearest villus axis and the distance to the nearest 
+crypt base as covariates in the model.
+
+Higher distances should characterize cells that are more likely to be in the 
+luminal surface epithelium. Regressing out these distances should reduce the 
+residual spatial autocorrelation and enable a more accurate estimation of the 
+association between immune cell proximity and gene expression.
+
+### Define spatial covariates
+
+The supplied object does not contain annotated villus axes or crypt-base
+coordinates. As a first sensitivity analysis, we use distance to the nearest
+fibroblast and to the nearest stem cell as proxies for stromal proximity and
+crypt-base proximity, respectively.
+
+We use `log1p` distances to limit the influence of large distances. Cells that
+belong to a reference population have distance zero. The original `X` remains
+untransformed, so its coefficient retains the same units in both models.
+We keep all epithelial cells, the original patches, the Pearson transformation,
+and `k = 10` fixed; only the regression design changes.
+
+Globally, the new covariates are not strongly correlated with each other or with 
+`X`. 
+
+```{r enriched-covariates, class.source = "fold-show"}
+# Reference populations can be replaced with annotated structure coordinates.
+spatial_references <- list(
+    log_dist_fibroblast = xy[which(spe$tier1 == "Fibroblast"), , drop = FALSE],
+    log_dist_stem = xy[which(spe$tier2 == "Stem cells"), , drop = FALSE]
+)
+stopifnot(all(vapply(spatial_references, nrow, integer(1)) > 0L))
+
+enriched_xy <- spatialCoords(spe)[use, , drop = FALSE]
+spatial_covariates <- as.data.frame(lapply(spatial_references, function(reference) {
+    log1p(FNN::get.knnx(
+        data = as.matrix(reference), query = as.matrix(enriched_xy), k = 1
+    )$nn.dist[, 1])
+}))
+enriched_predictors <- cbind(de_predictors, spatial_covariates)
+stopifnot(
+    nrow(enriched_predictors) == length(patches),
+    all(is.finite(as.matrix(enriched_predictors)))
+)
+
+# Correlations across all epithelial cells are descriptive; fitting is within patch.
+cor(enriched_predictors)
+```
+
+Figure \@ref(fig:enriched-covariate-map) shows the spatial covariates on the 
+tissue.
+
+```{r enriched-covariate-map, fig.width=12, fig.height=6, fig.cap="Spatial covariates used in the extended model, shown on a log1p scale. Distances refer to cell populations, not annotated anatomical boundaries."}
+#| fig-width: 12
+#| fig-height: 6
+covariate_map <- dplyr::bind_rows(lapply(names(spatial_covariates), function(variable) {
+    data.frame(enriched_xy, covariate = variable,
+        value = spatial_covariates[[variable]])
+}))
+
+ggplot() +
+    geom_point(data = coords, aes(x, y), color = "grey90", size = 0.15) +
+    geom_point(data = covariate_map, aes(x, y, color = value), size = 0.5) +
+    facet_wrap(~ covariate, ncol = 2) +
+    scale_color_gradient(low = "white", high = "red") +
+    coord_fixed() +
+    theme_void() +
+    theme(legend.position = "bottom") +
+    labs(color = "log1p(distance)")
+```
+
+### Refit the model and recompute Moran's I
+
+The same extended predictor table must be passed to `patchDE()` and the OLS
+Moran diagnostics. Each model has its own OLS null expectation and variance:
+a change in $\Delta I$ therefore includes changes in both observed Moran's I
+and its reference expectation. BH correction is applied separately for each
+model, across all patch-gene tests for Moran's I and across all patch-gene
+coefficients for `X`. 
+
+```{r enriched-model-fit, class.source = "fold-show"}
+enriched_de_res <- patchDE(
+    y = t(assay(spe, "counts")[, use, drop = FALSE]),
+    df = enriched_predictors,
+    patch = patches,
+    method = "hasty",
+    pearson = TRUE,
+    tot = colSums(assay(spe, "counts")[, use, drop = FALSE]),
+    return_residuals = TRUE
+)
+
+enriched_moran_res <- getMoranGlobal(
+    residuals = enriched_de_res$residuals,
+    xy = enriched_xy,
+    patch = patches,
+    k = 10,
+    inference_method = "ols",
+    df = enriched_predictors,
+    p_adjust_method = "BH",
+    adjustment_scope = "global"
+)
+
+model_levels <- c("X only", "X + spatial covariates")
+enriched_moran_all <- dplyr::bind_rows(
+    dplyr::mutate(moran_res, model = model_levels[1]),
+    dplyr::mutate(enriched_moran_res, model = model_levels[2])
+) |>
+    dplyr::mutate(model = factor(model, levels = model_levels))
+
+# Report failures before restricting the comparison to valid paired results.
+enriched_moran_all |>
+    dplyr::count(model, status, name = "n_patch_gene_pairs")
+```
+
+### Compare residual spatial structure and the association with X
+
+We retain patch-gene pairs with valid Moran diagnostics in both models for the
+paired summaries and plots. 
+
+```{r enriched-model-comparison}
+# Collect X estimates without depending on the plotting tables above.
+enriched_effects <- dplyr::bind_rows(lapply(seq_along(model_levels), function(i) {
+    fit <- list(de_res, enriched_de_res)[[i]]
+    estimates <- as.data.frame.table(fit$de$X$ests, responseName = "estimate") |>
+        dplyr::rename(gene = Var1, patch = Var2)
+    p_values <- as.data.frame.table(fit$de$X$pvals, responseName = "p_value_est") |>
+        dplyr::rename(gene = Var1, patch = Var2)
+    dplyr::left_join(estimates, p_values, by = c("gene", "patch")) |>
+        dplyr::mutate(
+            gene = as.character(gene), patch = as.character(patch),
+            p_adjusted_est = p.adjust(p_value_est, method = "BH"),
+            model = factor(model_levels[i], levels = model_levels)
+        )
+}))
+
+enriched_comparison_long <- enriched_moran_all |>
+    dplyr::mutate(
+        gene = as.character(gene), patch = as.character(patch),
+        delta_i = observed - expected
+    ) |>
+    dplyr::left_join(enriched_effects, by = c("gene", "patch", "model"))
+
+enriched_comparison <- enriched_comparison_long |>
+    dplyr::filter(model == model_levels[1], status == "ok") |>
+    dplyr::select(-model) |>
+    dplyr::inner_join(
+        enriched_comparison_long |>
+            dplyr::filter(model == model_levels[2], status == "ok") |>
+            dplyr::select(-model),
+        by = c("gene", "patch"), suffix = c("_original", "_enriched")
+    ) |>
+    dplyr::mutate(
+        change_observed = observed_enriched - observed_original,
+        change_expected = expected_enriched - expected_original,
+        change_delta_i = delta_i_enriched - delta_i_original,
+        change_estimate = estimate_enriched - estimate_original
+    )
+
+enriched_comparison |>
+    dplyr::summarise(
+        n_paired = dplyr::n(),
+        median_change_observed = median(change_observed),
+        median_change_expected = median(change_expected),
+        median_change_delta_i = median(change_delta_i),
+        fraction_delta_i_reduced = mean(change_delta_i < 0),
+        n_moran_significant_original = sum(p_adjusted_original < 0.05),
+        n_moran_significant_enriched = sum(p_adjusted_enriched < 0.05)
+    )
+
+enriched_comparison |>
+    with(table(
+    original_X_significant = p_adjusted_est_original < 0.05,
+    enriched_X_significant = p_adjusted_est_enriched < 0.05
+  ))
+```
+
+From a total of `r nrow(enriched_comparison)` patch-gene pairs with valid Moran 
+diagnostics in both models, `r round(sum(enriched_comparison$change_delta_i < 0)/nrow(enriched_comparison) * 100, 1)`% of pairs show a
+reduction in the residual Moran displacement after including the additional 
+covariates. This led to `r sum(enriched_comparison$p_adjusted_original < 0.05, na.rm = TRUE)` 
+patch-gene pairs with significant residual spatial structure in the original 
+model, to `r sum(enriched_comparison$p_adjusted_enriched < 0.05, na.rm = TRUE)` pairs after including the additional covariates.
+
+The inclusion of the two spatial covariates also changed the number of 
+patch-gene pairs with a significant association between immune cell proximity 
+and gene expression: of the `r sum(enriched_comparison$p_adjusted_est_original < 0.05, na.rm = TRUE)` significant pairs in the original model, only `r sum(enriched_comparison$p_adjusted_est_enriched < 0.05 & enriched_comparison$p_adjusted_est_original < 0.05, na.rm = TRUE)` remained 
+significant after including the additional covariates and `r sum(enriched_comparison$p_adjusted_est_enriched < 0.05 & enriched_comparison$p_adjusted_est_original >= 0.05, na.rm = TRUE)` new pairs became significant.
+
+Figure \@ref(fig:enriched-model-scatter) shows the paired comparison of residual Moran displacement and the coefficient of `X` before and after including the additional 
+covariates. 
+
+```{r enriched-model-scatter, fig.width=12, fig.height=6, fig.cap="Paired comparison of residual Moran displacement (left) and the coefficient of X (right). The dashed line indicates equality. Blue points in the right panel indicate a reduction in Delta I after adjustment."}
+#| fig-width: 12
+#| fig-height: 6
+p_enriched_moran <- ggplot(enriched_comparison,
+    aes(delta_i_original, delta_i_enriched)) +
+    geom_point(alpha = 0.2, size = 0.5, color = "cyan4") +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+    theme_minimal() +
+    labs(x = expression(Delta * I ~ "(X only)"),
+        y = expression(Delta * I ~ "(extended model)"))
+
+p_enriched_effect <- ggplot(enriched_comparison,
+    aes(estimate_original, estimate_enriched, color = change_delta_i)) +
+    geom_point(alpha = 0.5, size = 0.7, na.rm = TRUE) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+    scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    labs(x = "X estimate (X only)", y = "X estimate (extended model)",
+        color = expression(Change ~ "in" ~ Delta * I))
+
+p_enriched_moran | p_enriched_effect
+```
+
+### Migration of the paired p-values
+
+Figure \@ref(fig:enriched-pp-migration) extends the earlier pp-plot by connecting
+each patch-gene pair's original position (open circle) to its position after
+covariate adjustment (filled point). Arrows point towards the extended model.
+The axes retain the BH-adjusted p-values from the full analyses.
+
+Opacity highlights associations with `X` that remain or become significant.
+Pairs that lose significance are fainter, and pairs that are non-significant
+in both models form a faint background. Each endpoint is colored by its own
+model's significance quadrant, with grey arrows from model 1 to model 2.
+The compact annotation gives the two upper-quadrant totals in model 1 and
+model 2, followed by the number of actual paired transitions from A+/M+ to
+A+/M- (A: association; M: Moran significance). For these transitions, an
+association remains significant while residual spatial autocorrelation is no
+longer detected. This count cannot be inferred from changes in quadrant totals.
+All valid pairs are retained as points; arrows are drawn only when the association
+is significant in at least one model.
+
+`plotMoranPPMigration()` matches genes and patches by identifier, retaining
+only valid common pairs and reporting omissions. Both fits must use the same
+predictor coding and patch partition; matching patch names alone cannot verify
+that the partition is identical. Different diagnostic graphs, including different
+`k`, can be compared. DE p-values are adjusted across the full selected
+coefficient's gene-patch family before matching; Moran adjustments are retained
+as supplied. Both plotting functions return customizable `ggplot` objects and
+also accept results from `patchDE.spe()` and `getMoranGlobal.spe()`.
+Use `color_by = "effect_sign"` to color points by coefficient sign instead;
+`annotate = FALSE` disables the migration annotation. Migration plot data use
+`_1` and `_2` suffixes, consistently with the input argument names. Set
+`display_cap = 6` to compress both axes and mark larger scores with triangles;
+this changes only the display, not p-values, classifications or counts. With
+`display_cap = NULL` (the default), the full range is shown.
+
+Movement from the upper-right to the upper-left quadrant indicates that an
+association remains significant while residual spatial autocorrelation is no
+longer detected. Downward movement indicates weaker evidence for the
+association with `X`; leftward movement indicates weaker evidence for residual
+spatial structure. These changes describe sensitivity to covariate adjustment,
+not proof that confounding has been removed. 
+
+```{r enriched-pp-migration, fig.width=15, fig.height=7, fig.cap="Migration of BH-adjusted p-values after spatial covariate adjustment. Open circles show the original model; arrows lead to filled points for the extended model. Opacity highlights associations with X that remain or become significant. Colors show each endpoint's significance quadrant. Compact annotations show upper-quadrant totals in the two models and actual paired transitions from Association + / Moran + to Association + / Moran -. Dashed lines mark adjusted p = 0.05 for both tests."}
+#| fig-width: 15
+#| fig-height: 7
+plotMoranPPMigration(
+    de_1 = de_res, moran_1 = moran_res,
+    de_2 = enriched_de_res, moran_2 = enriched_moran_res,
+    predictor = "X",
+    model_labels = c("X only", "Extended")
+)
+```
+
+### Revisit the selected gene and region
+
+We reuse `gene_of_interest`, the patch-defined zoom, and the quadrant colors
+from the earlier overview. Both local analyses cover every epithelial cell for
+this gene before zooming, with BH correction across cells separately per model.
+Patch labels in the upper panels show global $\Delta I$ from the full
+patch-gene analyses. The lower panels show the coefficient of `X` on a common
+color scale, with solid outlines for significant associations. Coefficient
+p-values retain BH correction across the full patch-gene family for each model.
+
+```{r enriched-focus-comparison}
+enriched_comparison |>
+    dplyr::filter(gene == gene_of_interest, patch == as.character(patch_of_interest)) |>
+    dplyr::select(
+        gene, patch, delta_i_original, delta_i_enriched,
+        estimate_original, estimate_enriched,
+        p_adjusted_est_original, p_adjusted_est_enriched,
+        p_adjusted_original, p_adjusted_enriched
+    )
+```
+
+```{r enriched-local-moran, class.source = "fold-show"}
+enriched_focus_local <- getMoranLocal(
+    residuals = enriched_de_res$residuals[, gene_of_interest, drop = FALSE],
+    xy = enriched_xy,
+    patch = patches,
+    k = local_k,
+    inference_method = "ols",
+    df = enriched_predictors,
+    p_adjust_method = "BH",
+    adjustment_scope = "global"
+)
+
+enriched_focus_cells <- dplyr::bind_rows(
+    dplyr::mutate(focus_local, model = model_levels[1]),
+    dplyr::mutate(enriched_focus_local, model = model_levels[2])
+) |>
+    dplyr::mutate(
+        model = factor(model, levels = model_levels),
+        local_significant = !is.na(p_adjusted) & p_adjusted < significance_level
+    )
+
+enriched_focus_polygons <- dplyr::bind_rows(lapply(model_levels, function(model_name) {
+    annotations <- enriched_comparison_long |>
+        dplyr::filter(model == model_name, gene == gene_of_interest) |>
+        dplyr::transmute(
+            patch, delta_i = ifelse(status == "ok", delta_i, NA_real_),
+            moran_significant = !is.na(p_adjusted) & p_adjusted < significance_level,
+            estimate,
+            model_significant = !is.na(p_adjusted_est) &
+                p_adjusted_est < significance_level
+        )
+    getPatchPolys(xy = enriched_xy, patch = patches, patch_data = annotations) |>
+        dplyr::mutate(model = factor(model_name, levels = model_levels))
+}))
+enriched_focus_centroids <- enriched_focus_polygons |>
+    dplyr::group_by(model, patch, delta_i) |>
+    dplyr::summarise(x = mean(x), y = mean(y), .groups = "drop")
+```
+
+```{r enriched-region-map, fig.width=12, fig.height=10, fig.cap="Residual spatial structure (A–B) and effect sizes for X (C–D), before and after covariate adjustment in the same region. In A–B, full opacity indicates significant local Moran tests, solid outlines indicate significant global Moran tests, and labels show global Delta I. In C–D, colors show X coefficients on a shared scale and solid outlines indicate significant associations with X. Significance uses BH-adjusted p-values at the selected threshold."}
+#| fig-width: 12
+#| fig-height: 10
+# Reuse the background, zoom, point sizes, and legend style of gene-patch-overview.
+# Explicit limits keep the effect-size scale identical in both model panels.
+enriched_effect_limits <- range(c(
+    0, enriched_focus_polygons$estimate[is.finite(enriched_focus_polygons$estimate)]
+))
+
+enriched_region_plots <- lapply(model_levels, function(model_name) {
+    model_cells <- dplyr::filter(enriched_focus_cells, model == model_name)
+    model_polygons <- dplyr::filter(enriched_focus_polygons, model == model_name)
+    model_centroids <- dplyr::filter(enriched_focus_centroids, model == model_name)
+
+    p_moran <- focus_base +
+        geom_point(
+            data = model_cells,
+            aes(x = x, y = y, fill = quadrant, alpha = local_significant),
+            size = cell_point_size, shape = 21
+        ) +
+        geom_polygon(
+            data = model_polygons,
+            aes(x = x, y = y, group = patch, linetype = moran_significant),
+            fill = NA, linewidth = 1, color = "black"
+        ) +
+        geom_text(
+            data = model_centroids,
+            aes(x = x, y = y, label = round(delta_i, 2)),
+            size = 4, na.rm = TRUE
+        ) +
+        scale_fill_manual(
+            values = quadrant_colors, na.value = "grey75", name = "Quadrant"
+        ) +
+        scale_linetype_manual(
+            values = c("FALSE" = "dotted", "TRUE" = "solid"),
+            labels = significance_labels,
+            name = paste0("Global Moran's I\n", significance_title)
+        ) +
+        scale_alpha_manual(
+            values = c("FALSE" = 0.2, "TRUE" = 1),
+            labels = significance_labels,
+            name = paste0("Local Moran's I\n", significance_title)
+        ) +
+        focus_line_guide +
+        labs(title = "Residual spatial structure",
+            subtitle = paste0(model_name, " — labels: patch Delta I"))
+
+    p_effect <- focus_base +
+        geom_polygon(
+            data = model_polygons,
+            aes(x = x, y = y, group = patch,
+                linetype = model_significant, fill = estimate),
+            color = "black", linewidth = 1
+        ) +
+        scale_fill_gradient2(
+            low = "blue", mid = "white", high = "red", midpoint = 0,
+            limits = enriched_effect_limits, na.value = "grey75", name = "Estimate"
+        ) +
+        scale_linetype_manual(
+            values = c("FALSE" = "dotted", "TRUE" = "solid"),
+            labels = significance_labels, name = significance_title
+        ) +
+        focus_line_guide +
+        labs(title = "Association with immune neighbors", subtitle = model_name)
+
+    list(moran = p_moran, effect = p_effect)
+})
+
+# Four separate panels, with the same arrangement and lettering as the overview.
+patchwork::wrap_plots(
+    enriched_region_plots[[1]]$moran, enriched_region_plots[[2]]$moran,
+    enriched_region_plots[[1]]$effect, enriched_region_plots[[2]]$effect,
+    ncol = 2
+) +
+    patchwork::plot_annotation(
+        title = paste0(gene_of_interest, " — region around patch ", patch_of_interest),
+        tag_levels = "A"
+    )
+
+```
+
+The reduction in residual spatial autocorrelation after including stromal- and 
+stem-cell proximity covariates suggests that the X-only model did not fully 
+capture spatially structured expression variation for a subset of patch–gene 
+pairs. This finding is consistent with model underspecification due to omitted 
+spatial context, but does not establish that the original X coefficients were 
+biased or that the extended model is correctly specified.
+
+## Robustness across patch and neighborhood sizes
+
+We now ask whether the contribution of stromal- and stem-cell proximity
+persists across the earlier grid of `npatches = 50, 100, 200` and
+`k = 5, 10, 20`. We reuse the saved patch assignments, keeping the cells,
+predictors, and response transformation fixed between models within each
+configuration. Changing `k` changes only the Moran graph: coefficients and
+regression p-values are fitted once per model and patch configuration.
+
+### Compute and retain the grid results
+
+The following chunk documents regeneration of
+`inst/extdata/moran_enriched_patch_neighborhood_grid.rds`. 
+The object retains global Moran results, `X` coefficients and p-values,
+patch assignments, and input metadata, but no full residual matrices.
+
+```{r enriched-grid-compute, eval=FALSE}
+robustness_counts <- t(assay(spe, "counts")[, use, drop = FALSE])
+robustness_tot <- colSums(assay(spe, "counts")[, use, drop = FALSE])
+robustness_designs <- setNames(
+    list(de_predictors, enriched_predictors), model_levels
+)
+stopifnot(
+    isTRUE(all.equal(grid_xy, enriched_xy)),
+    all(vapply(robustness_designs, nrow, integer(1)) == nrow(grid_xy)),
+    all(vapply(robustness_designs, function(df) {
+        all(is.finite(as.matrix(df)))
+    }, logical(1)))
+)
+
+robustness_results <- lapply(npatches_values, function(n) {
+    configuration_patch <- patch_grid_results[[as.character(n)]]$patches$patch
+    model_results <- lapply(model_levels, function(model_name) {
+        predictors <- robustness_designs[[model_name]]
+        fit <- patchDE(
+            y = robustness_counts, df = predictors,
+            patch = configuration_patch,
+            method = "hasty", pearson = TRUE, tot = robustness_tot,
+            return_residuals = TRUE
+        )
+        estimates <- as.data.frame.table(fit$de$X$ests,
+            responseName = "estimate") |>
+            dplyr::rename(gene = Var1, patch = Var2)
+        p_values <- as.data.frame.table(fit$de$X$pvals,
+            responseName = "p_value_est") |>
+            dplyr::rename(gene = Var1, patch = Var2)
+        effects <- dplyr::left_join(estimates, p_values, by = c("gene", "patch")) |>
+            dplyr::mutate(
+                gene = as.character(gene), patch = as.character(patch),
+                p_adjusted_est = p.adjust(p_value_est, method = "BH"),
+                npatches = n, model = model_name
+            )
+        moran <- dplyr::bind_rows(lapply(grid_k_values, function(k_value) {
+            getMoranGlobal(
+                residuals = fit$residuals, xy = grid_xy,
+                patch = configuration_patch, k = k_value,
+                inference_method = "ols", df = predictors,
+                p_adjust_method = "BH", adjustment_scope = "global"
+            )
+        })) |>
+            dplyr::mutate(npatches = n, model = model_name,
+                delta_i = observed - expected)
+        list(effects = effects, moran = moran)
+    })
+    list(
+        patch = configuration_patch,
+        effects = dplyr::bind_rows(lapply(model_results, `[[`, "effects")),
+        moran = dplyr::bind_rows(lapply(model_results, `[[`, "moran"))
+    )
+})
+names(robustness_results) <- as.character(npatches_values)
+
+saveRDS(list(
+    results = robustness_results,
+    npatches_values = npatches_values, k_values = grid_k_values,
+    model_levels = model_levels, predictors = robustness_designs,
+    xy = grid_xy, genes = colnames(robustness_counts),
+    cell_ids = as.character(spe$cell_id[use]), totals = robustness_tot,
+    method = "hasty", pearson = TRUE, inference_method = "ols",
+    session_info = sessionInfo()
+), file = file.path(pkgload::pkg_path(), "inst", "extdata",
+    "moran_enriched_patch_neighborhood_grid.rds"), compress = "xz")
+```
+
+```{r enriched-grid-load, include=FALSE}
+enriched_grid <- readRDS(system.file(
+    "extdata", "moran_enriched_patch_neighborhood_grid.rds", package = "SpaceMosaic"
+))
+# Prevent accidental comparisons with different cells, covariates, or partitions.
+stopifnot(
+    identical(enriched_grid$npatches_values, npatches_values),
+    identical(enriched_grid$k_values, grid_k_values),
+    identical(enriched_grid$model_levels, model_levels),
+    identical(enriched_grid$genes, rownames(spe)),
+    identical(enriched_grid$cell_ids, as.character(spe$cell_id[use])),
+    isTRUE(all.equal(enriched_grid$xy, enriched_xy)),
+    isTRUE(all.equal(enriched_grid$predictors,
+        setNames(list(de_predictors, enriched_predictors), model_levels))),
+    isTRUE(all.equal(enriched_grid$totals,
+        colSums(assay(spe, "counts")[, use, drop = FALSE]))),
+    all(vapply(as.character(npatches_values), function(n) {
+        identical(enriched_grid$results[[n]]$patch,
+            patch_grid_results[[n]]$patches$patch)
+    }, logical(1)))
+)
+robustness_moran <- dplyr::bind_rows(lapply(enriched_grid$results, `[[`, "moran"))
+robustness_effects <- dplyr::bind_rows(lapply(enriched_grid$results, `[[`, "effects"))
+```
+
+### Does covariate adjustment reduce residual spatial structure at every scale?
+
+We compare models using the same valid patch-gene pairs within each scenario.
+Following the upper-tail comparison in Figure \@ref(fig:moran-grid-ecdf),
+Figure \@ref(fig:enriched-grid-summary) shows the 90th, 95th, and 99th
+percentiles of $\Delta I$ directly. Columns identify patch configurations and
+rows identify neighborhood sizes. At each percentile, a grey segment connects
+the two models: a leftward displacement for the extended model indicates a
+smaller residual Moran displacement. 
+
+Statistical detection is summarized separately using the fraction of BH-adjusted 
+Moran p-values below 0.05, which also depends on patch size and the null variance.
+
+```{r enriched-grid-summary-data}
+robustness_moran_pairs <- robustness_moran |>
+    dplyr::filter(model == model_levels[1]) |>
+    dplyr::select(-model) |>
+    dplyr::inner_join(
+        robustness_moran |>
+            dplyr::filter(model == model_levels[2]) |>
+            dplyr::select(-model),
+        by = c("npatches", "k", "patch", "gene"),
+        suffix = c("_original", "_enriched")
+    )
+robustness_coverage <- robustness_moran_pairs |>
+    dplyr::group_by(npatches, k) |>
+    dplyr::summarise(
+        n_total = dplyr::n(),
+        n_paired = sum(status_original == "ok" & status_enriched == "ok"),
+        .groups = "drop"
+    ) |>
+    dplyr::mutate(percent_paired = 100 * n_paired / n_total)
+robustness_valid_pairs <- robustness_moran_pairs |>
+    dplyr::filter(status_original == "ok", status_enriched == "ok") |>
+    dplyr::select(npatches, k, patch, gene)
+
+robustness_moran_valid <- robustness_moran |>
+    dplyr::inner_join(robustness_valid_pairs,
+        by = c("npatches", "k", "patch", "gene"))
+robustness_moran_summary <- robustness_moran_valid |>
+    dplyr::group_by(npatches, k, model) |>
+    dplyr::summarise(
+        percent_significant = 100 * mean(p_adjusted < 0.05),
+        percent_significant_raw = 100 * mean(p_value < 0.05),
+        .groups = "drop"
+    )
+robustness_scale_comparison <- robustness_moran_summary |>
+    dplyr::filter(model == model_levels[1]) |>
+    dplyr::select(-model) |>
+    dplyr::inner_join(
+        robustness_moran_summary |>
+            dplyr::filter(model == model_levels[2]) |>
+            dplyr::select(-model),
+        by = c("npatches", "k"), suffix = c("_original", "_enriched")
+    )
+# Reference neighborhood for the compact significance summary in the text.
+robustness_significance_reference <- robustness_scale_comparison |>
+    dplyr::filter(k == 10) |>
+    dplyr::arrange(npatches)
+robustness_tail_probs <- c(0.90, 0.95, 0.99)
+# Match the inverse-ECDF quantiles used in moran-grid-ecdf.
+robustness_tail_quantiles <- robustness_moran_valid |>
+    dplyr::group_by(npatches, k, model) |>
+    dplyr::reframe(
+        probability = robustness_tail_probs,
+        delta_i = as.numeric(quantile(delta_i, robustness_tail_probs, type = 1))
+    ) |>
+    dplyr::mutate(
+        model = factor(model, levels = model_levels),
+        percentile = factor(paste0(100 * probability, "%"),
+            levels = c("99%", "95%", "90%"))
+    )
+robustness_quantile_pairs <- robustness_tail_quantiles |>
+    dplyr::filter(model == model_levels[1]) |>
+    dplyr::select(-model) |>
+    dplyr::inner_join(
+        robustness_tail_quantiles |>
+            dplyr::filter(model == model_levels[2]) |>
+            dplyr::select(-model),
+        by = c("npatches", "k", "probability", "percentile"),
+        suffix = c("_original", "_enriched")
+    ) |>
+    dplyr::mutate(relative_reduction_percent =
+        100 * (1 - delta_i_enriched / delta_i_original))
+robustness_tail_reduction_summary <- robustness_quantile_pairs |>
+    dplyr::group_by(probability) |>
+    dplyr::summarise(
+        n_scenarios = dplyr::n(),
+        n_reduced = sum(delta_i_enriched < delta_i_original),
+        min_reduction_percent = min(relative_reduction_percent),
+        max_reduction_percent = max(relative_reduction_percent),
+        .groups = "drop"
+    ) |>
+    dplyr::arrange(probability)
+robustness_tail_left <- min(
+    quantile(robustness_moran_valid$delta_i, 0.85, type = 1),
+    robustness_tail_quantiles$delta_i
+)
+robustness_tail_right <- max(robustness_tail_quantiles$delta_i)
+robustness_tail_padding <- max(0.005,
+    0.06 * (robustness_tail_right - robustness_tail_left))
+robustness_tail_xlim <- c(robustness_tail_left - robustness_tail_padding,
+    robustness_tail_right + robustness_tail_padding)
+
+```
+
+Valid paired diagnostics cover
+`r round(min(robustness_coverage$percent_paired), 1)`–`r round(max(robustness_coverage$percent_paired), 1)`%
+of all patch-gene pairs across the nine scenarios.
+
+```{r enriched-grid-summary, fig.width=10, fig.height=6.5, fig.cap="Upper-tail comparison of residual Moran displacement before and after covariate adjustment. Columns show the requested number of patches and rows show k. Points show inverse-ECDF quantiles at 90%, 95%, and 99%; grey segments connect the two models at the same percentile. A leftward shift indicates a smaller Delta I. All panels share the same horizontal scale and models use the same valid patch-gene pairs within each scenario."}
+#| fig-width: 10
+#| fig-height: 6.5
+ggplot(robustness_tail_quantiles, aes(x = delta_i, y = percentile, color = model)) +
+    geom_segment(
+        data = robustness_quantile_pairs,
+        aes(x = delta_i_original, xend = delta_i_enriched,
+            y = percentile, yend = percentile),
+        inherit.aes = FALSE, color = "grey75", linewidth = 0.7
+    ) +
+    geom_point(size = 3) +
+    facet_grid(k ~ npatches, labeller = label_both, scales = "fixed") +
+    coord_cartesian(xlim = robustness_tail_xlim) +
+    scale_color_manual(values = setNames(c("grey40", "cyan4"), model_levels)) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(), legend.position = "bottom") +
+    labs(
+        x = expression(Delta * I), y = "Empirical percentile", color = "Model",
+        title = "Upper tail of residual spatial autocorrelation"
+    )
+
+```
+
+All three displayed percentiles of $\Delta I$ are lower in the extended
+model in each of the nine scenarios. Across scenarios, the relative reductions
+are `r paste(sprintf("%gth percentile: %.1f–%.1f%%", 100 * robustness_tail_reduction_summary$probability, robustness_tail_reduction_summary$min_reduction_percent, robustness_tail_reduction_summary$max_reduction_percent), collapse = "; ")`.
+The largest reduction occurs at the 99th percentile for `npatches = 50`.
+
+Figure \@ref(fig:enriched-grid-significance) complements the percentile plot
+by showing the fraction of significant Moran tests, which is lower in the
+extended model in all scenarios.
+At `k = 10`, the percentages of valid paired tests significant
+at BH-adjusted p < 0.05 change as follows (original to extended model):
+`r paste(sprintf("%s requested patches: %.2f%% to %.2f%%", robustness_significance_reference$npatches, robustness_significance_reference$percent_significant_original, robustness_significance_reference$percent_significant_enriched), collapse = "; ")`.
+
+```{r enriched-grid-significance, fig.width=10, fig.height=3.5, fig.cap="Percentage of valid paired patch-gene tests with significant positive residual spatial autocorrelation (BH-adjusted p < 0.05). Columns show the requested number of patches; colors distinguish the models. Panels share the same percentage scale. Each scenario uses the same valid pairs for both models, while p-values retain BH adjustment across the full original testing family for each model and scenario. Lines connect the three evaluated k values."}
+#| fig-width: 10
+#| fig-height: 3.5
+robustness_significance_plot_data <- robustness_moran_summary |>
+    dplyr::mutate(model = factor(model, levels = model_levels))
+
+ggplot(robustness_significance_plot_data,
+    aes(x = k, y = percent_significant, color = model, group = model)) +
+    geom_line(linewidth = 0.7) +
+    geom_point(size = 2) +
+    facet_grid(~ npatches, labeller = label_both, scales = "fixed") +
+    scale_x_continuous(breaks = grid_k_values) +
+    scale_y_continuous(limits = c(0, NA),
+        expand = expansion(mult = c(0, 0.08))) +
+    scale_color_manual(values = setNames(c("grey40", "cyan4"), model_levels)) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid.minor = element_blank(), legend.position = "bottom") +
+    labs(
+        x = "Number of neighbors (k)", y = "Significant Moran tests (%)",
+        color = "Model", title = "Detection of residual spatial autocorrelation"
+    )
+```
+
+Increasing `k` lowers upper-tail $\Delta I$ here without consistently lowering
+the fraction of significant tests. In the X-only model, the significant fraction
+increases with `k` in all three patch configurations, whereas it is not monotonic
+in the extended model. The two figures illustrate the distinction between
+statistic magnitude and model-based inference.
+
+Note that the percentage of significant tests lowers with increasing patch number. 
+This is possibly due to many reasons. Firstly, smaller patches are more homogeneous, 
+have fewer cells and more non-testable pairs. Moreover, the correction for 
+multiple testing is more stringent with an increased number of tests.
+
+### Patch and gene level summaries
+
+We revisit the earlier threshold-based screening after adding the two spatial
+covariates. For a direct comparison, each scenario retains its original
+`threshold_by_grid` cutoff: the median of patch-specific maximum $\Delta I$
+values in the X-only model. 
+
+```{r enriched-grid-patch-gene-summaries}
+covariate_screen <- robustness_moran_pairs |>
+    dplyr::filter(status_original == "ok", status_enriched == "ok") |>
+    dplyr::left_join(threshold_by_grid, by = c("npatches", "k"))
+
+covariate_patch_summary <- covariate_screen |>
+    dplyr::group_by(npatches, k, patch) |>
+    dplyr::summarise(
+        n_original = sum(delta_i_original > threshold),
+        n_enriched = sum(delta_i_enriched > threshold), .groups = "drop"
+    ) |>
+    dplyr::arrange(npatches, k, desc(n_enriched), desc(n_original), patch)
+
+covariate_gene_summary <- covariate_screen |>
+    dplyr::group_by(npatches, k, gene) |>
+    dplyr::summarise(
+        n_original = sum(delta_i_original > threshold),
+        n_enriched = sum(delta_i_enriched > threshold), .groups = "drop"
+    ) |>
+    dplyr::arrange(npatches, k, desc(n_enriched), desc(n_original), gene)
+```
+
+In figures \@ref(fig:enriched-grid-top-patches) and
+\@ref(fig:enriched-grid-top-genes) each pair of bars shows the X-only model 
+first (lighter) and the covariate-adjusted model second (darker), using the same 
+original threshold. Colors identify `k`.
+
+We select the top five positive-count candidates from each model
+at each `k`, then retain their union across the three neighborhood sizes within
+each partition. 
+
+```{r enriched-grid-top-patches, fig.width=20, fig.height=7, fig.align='center', fig.cap="Number of genes above the original diagnostic threshold in each patch. The first, lighter bar shows the X-only model and the second, darker bar the covariate-adjusted model. Patches selected among the top five positive-count candidates in either model at any k are displayed for all three k values within their partition. Each column shares a numerically ordered X axis. Absent bars represent actual zero counts. Rows show k and columns the requested number of patches."}
+#| fig-width: 8
+#| fig-height: 5
+ggplot(
+    covariate_patch_summary |>
+        dplyr::group_by(npatches, k) |>
+        dplyr::mutate(selected =
+            (n_original > 0 & dplyr::row_number(desc(n_original)) <= 5) |
+            (n_enriched > 0 & dplyr::row_number(desc(n_enriched)) <= 5)
+        ) |>
+        dplyr::group_by(npatches, patch) |>
+        dplyr::filter(any(selected)) |>
+        dplyr::ungroup() |>
+        dplyr::mutate(patch = factor(patch, levels = sort(unique(as.integer(patch))))) |>
+        tidyr::pivot_longer(c(n_original, n_enriched),
+            names_to = "model", values_to = "n_above_threshold") |>
+        dplyr::mutate(model = factor(model,
+            levels = c("n_original", "n_enriched"), labels = model_levels)),
+    aes(x = tidytext::reorder_within(patch, desc(n_above_threshold), npatches), 
+        y = n_above_threshold, fill = as.factor(k),
+        alpha = model, group = model)
+) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+    facet_grid(k ~ npatches, labeller = label_both,
+        scales = "free_x", space = "free_x") +
+    geom_text(
+        data = threshold_by_grid,
+        aes(x = Inf, y = 20, label = paste0("Threshold = ", round(threshold, 2))),
+        inherit.aes = FALSE, hjust = 1.05, vjust = 1.2
+    ) +
+    scale_alpha_manual(values = setNames(c(0.4, 1), model_levels)) +
+    tidytext::scale_x_reordered() +
+    theme_minimal() +
+    theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = "Patch", y = "Number of genes above threshold",
+        fill = "Neighborhood size (k)", alpha = "Model")
+```
+
+Adjustment drastically reduces the number of genes above threshold with a maximum
+of 2 genes above threshold in both 50- and 100-patch partitions. In the 200-patch 
+partition, the adjusted model shows a reduction but not
+as dramatic. Patch selection is more sensitive to neighborhood size in
+the 200-patch partition, where no adjusted-model patch belongs to the top five
+at all three `k` values and new patches emerges (e.g. patches 106 and 115). 
+Several adjusted counts are only one, so ties also influence which patches enter 
+the top five.
+
+For genes, we select the top five positive-count candidates from each model at
+each `k`, then show their union for all three neighborhood sizes within each
+partition.
+
+```{r enriched-grid-top-genes, fig.width=20, fig.height=7, fig.align='center', fig.cap="Number of patches above the original diagnostic threshold for genes selected among the top five positive-count candidates in either model at any k. Retained genes are displayed for all three k values within their partition on a shared X axis. Absent bars represent actual zero counts. The first, lighter bar shows the X-only model and the second, darker bar the covariate-adjusted model. Rows show k and columns the requested number of patches."}
+#| fig-width: 8
+#| fig-height: 5
+ggplot(
+    covariate_gene_summary |>
+        dplyr::group_by(npatches, k) |>
+        dplyr::mutate(selected =
+            (n_original > 0 & dplyr::row_number(desc(n_original)) <= 5) |
+            (n_enriched > 0 & dplyr::row_number(desc(n_enriched)) <= 5)
+        ) |>
+        dplyr::group_by(npatches, gene) |>
+        dplyr::filter(any(selected)) |>
+        dplyr::ungroup() |>
+        dplyr::mutate(gene = factor(gene, levels = sort(unique(gene)))) |>
+        tidyr::pivot_longer(c(n_original, n_enriched),
+            names_to = "model", values_to = "n_above_threshold") |>
+        dplyr::mutate(model = factor(model,
+            levels = c("n_original", "n_enriched"), labels = model_levels)),
+    aes(x = tidytext::reorder_within(gene, desc(n_above_threshold), npatches), 
+        y = n_above_threshold, fill = as.factor(k),
+        alpha = model, group = model)
+) +
+    geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+    facet_grid(k ~ npatches, labeller = label_both, scales = "free_x", space = "free") +
+    geom_text(
+        data = threshold_by_grid,
+        aes(x = Inf, y = 20, label = paste0("Threshold = ", round(threshold, 2))),
+        inherit.aes = FALSE, hjust = 1.05, vjust = 1.2
+    ) +
+    scale_alpha_manual(values = setNames(c(0.4, 1), model_levels)) +
+    tidytext::scale_x_reordered() +
+    theme_minimal() +
+    theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = "Gene", y = "Number of patches above threshold",
+        fill = "Neighborhood size (k)", alpha = "Model")
+```
+
+A recurring, though less pronounced, core of genes remains after adjustment.
+`Cldn4` is among the adjusted top five in all nine scenarios, and `Fos` is 
+retained at every `k` in the 100- and 200-patch partitions. Other candidates 
+change substantially: `Oasl1`, which is among the X-only top five in every 
+scenario, has no patches above threshold after adjustment at `k = 20` in any 
+partition. Thus, both covariate adjustment and neighborhood size affect the 
+candidate list.
+
+### Fos residual spatial autocorrelation after covariate adjustment
+
+Figure \@ref(fig:enriched-grid-fos-map) revisits the spatial distribution of
+Fos residual Moran displacement in Figure \@ref(fig:moran-grid-fos-map).
+
+```{r enriched-grid-fos-map-data}
+fos_model_moran <- robustness_moran |>
+    dplyr::filter(gene == "Fos") |>
+    dplyr::mutate(
+        patch = as.character(patch),
+        k = factor(k, levels = grid_k_values),
+        delta_i = ifelse(status == "ok", delta_i, NA_real_),
+        p_adjusted = ifelse(status == "ok", p_adjusted, NA_real_)
+    )
+
+# Reuse the polygons already constructed for the original Fos map.
+fos_model_polygons <- fos_grid_polygons |>
+    dplyr::select(npatches, k, patch, x, y) |>
+    dplyr::left_join(fos_model_moran, by = c("npatches", "k", "patch"),
+        relationship = "many-to-many")
+
+fos_model_counts <- fos_model_moran |>
+    dplyr::group_by(model, npatches, k) |>
+    dplyr::summarise(
+        n_testable = sum(is.finite(p_adjusted)),
+        n_significant = sum(p_adjusted < 0.05, na.rm = TRUE),
+        .groups = "drop"
+    ) |>
+    dplyr::mutate(label = paste0(n_significant, "/", n_testable, " significant"))
+
+fos_model_fill_limits <- range(c(0, fos_model_moran$delta_i), na.rm = TRUE)
+```
+
+```{r enriched-grid-fos-map, fig.width=18, fig.height=9, fig.align='center', fig.cap="Spatial distribution of Fos residual Moran displacement before (left) and after (right) covariate adjustment. Within each block, columns show the requested number of patches and rows show k. Both blocks share the same spatial extent and color scale. Solid patch outlines indicate BH-adjusted global Moran p-values < 0.05; dotted outlines indicate non-significant tests. Grey patches have no valid displacement. Labels below each panel report significant patches over patches with valid tests, separately for each model."}
+#| fig-width: 18
+#| fig-height: 9
+fos_model_maps <- lapply(model_levels, function(model_name) {
+    ggplot() +
+        geom_point(
+            data = coords, aes(x = x, y = y),
+            color = "grey90", size = 0.15
+        ) +
+        geom_polygon(
+            data = dplyr::filter(fos_model_polygons, model == model_name),
+            aes(x = x, y = y, group = patch, fill = delta_i,
+                linetype = p_adjusted < 0.05),
+            color = "black", linewidth = 0.15
+        ) +
+        geom_text(
+            data = dplyr::filter(fos_model_counts, model == model_name),
+            aes(label = label),
+            x = mean(range(coords$x)),
+            y = min(coords$y) - 0.06 * diff(range(coords$y)), size = 2.6
+        ) +
+        facet_grid(k ~ npatches, labeller = label_both) +
+        scale_fill_gradient2(
+            low = "blue", mid = "white", high = "red",
+            midpoint = 0, limits = fos_model_fill_limits, na.value = "grey75"
+        ) +
+        scale_linetype_manual(
+            values = c("FALSE" = "dotted", "TRUE" = "solid")
+        ) +
+        coord_fixed(
+            xlim = range(coords$x),
+            ylim = c(min(coords$y) - 0.12 * diff(range(coords$y)), max(coords$y))
+        ) +
+        theme_void() +
+        theme(legend.position = "bottom", strip.text = element_text(size = 11)) +
+        labs(title = model_name, fill = expression(Delta * I)) +
+        guides(linetype = guide_legend(
+            title = "BH-adjusted p < 0.05",
+            override.aes = list(fill = "white", color = "black", linewidth = 1)
+        ))
+})
+
+fos_model_map <- patchwork::wrap_plots(
+    fos_model_maps, nrow = 1, guides = "collect") &
+    theme(legend.position = "bottom")
+
+fos_model_map
+```
+
+### Inspect a region with persistent Fos residual structure
+
+We now use the remaining diagnostic flags to select a region for closer
+inspection. Within `npatches = 50` and `k = 10`, we select the patch with the
+largest valid Fos $\Delta I$ in the covariate-adjusted model. Figure
+\@ref(fig:enriched-grid-fos-region) shows expression and the three predictors.
+We then keep this spatial window fixed to compare residual structure across
+all nine scenarios and adjusted associations with `X` across the three
+partitions.
+
+```{r enriched-grid-fos-region-data}
+fos_focus_npatches <- 50
+fos_focus_k <- 10
+fos_focus_result <- fos_model_moran |>
+    dplyr::filter(model == model_levels[2], npatches == fos_focus_npatches,
+        k == fos_focus_k, is.finite(delta_i)) |>
+    dplyr::arrange(desc(delta_i), patch) |>
+    dplyr::slice_head(n = 1)
+fos_focus_patch <- fos_focus_result$patch
+
+# Reuse the annotated polygons from the model comparison above.
+fos_focus_grid_polygons <- fos_model_polygons |>
+    dplyr::filter(model == model_levels[2]) |>
+    dplyr::mutate(moran_significant = !is.na(p_adjusted) & p_adjusted < 0.05)
+fos_focus_polygons <- fos_focus_grid_polygons |>
+    dplyr::filter(npatches == fos_focus_npatches, k == fos_focus_k)
+fos_focus_polygon <- dplyr::filter(fos_focus_polygons, patch == fos_focus_patch)
+fos_focus_xlim <- range(fos_focus_polygon$x) + c(-100, 100)
+fos_focus_ylim <- range(fos_focus_polygon$y) + c(-100, 100)
+
+fos_focus_cells <- data.frame(
+    enriched_xy,
+    log_expression = log1p(as.numeric(assay(spe, "counts")["Fos", use])),
+    enriched_predictors
+)
+fos_focus_sources <- list(
+    coords[FALSE, ],
+    coords[which(spe$tier1 == "Immune"), ],
+    coords[which(spe$tier1 == "Fibroblast"), ],
+    coords[which(spe$tier2 == "Stem cells"), ]
+)
+```
+
+The selected patch is `r fos_focus_patch`, with residual $\Delta I =$
+`r round(fos_focus_result$delta_i, 3)` and BH-adjusted global Moran p-value
+`r format.pval(fos_focus_result$p_adjusted, digits = 2)`.
+Its boundary is highlighted in the context maps; subsequent maps use the
+boundaries of each partition within the same region.
+
+```{r enriched-grid-fos-region, fig.width=12, fig.height=10, fig.align='center', fig.cap="Spatial context around the patch with the largest extended-model Fos residual Delta I at npatches = 50 and k = 10. A: log1p raw Fos counts. B: immune-neighbor count X (immune cells in green). C–D: log1p distance to the nearest fibroblast or Stem cell, respectively (reference cells in brown or purple). All three predictors are included in the extended model. Thick outlines identify the selected patch; thin outlines show the 50-patch partition. This spatial window is retained in the following residual and coefficient maps."}
+#| fig-width: 12
+#| fig-height: 10
+fos_focus_base <- ggplot() +
+    geom_point(data = coords, aes(x = x, y = y),
+        size = 0.5, color = "grey80") +
+    coord_fixed(xlim = fos_focus_xlim, ylim = fos_focus_ylim) +
+    theme_void() +
+    theme(legend.position = "right")
+
+fos_focus_variables <- c("log_expression", "X", "log_dist_fibroblast", "log_dist_stem")
+fos_focus_titles <- c("Fos expression", "Immune cell neighborhood",
+    "Distance to fibroblasts", "Distance to Stem cells")
+fos_focus_legends <- c("log1p(Fos counts)", "Immune neighbors",
+    "log1p(distance)", "log1p(distance)")
+fos_focus_source_colors <- c("grey80", "green4", "brown", "purple4")
+
+fos_focus_maps <- lapply(seq_along(fos_focus_variables), function(i) {
+    fos_focus_base +
+        geom_point(data = fos_focus_cells,
+            aes(x = x, y = y, fill = .data[[fos_focus_variables[i]]]),
+            shape = 21, size = 2) +
+        geom_point(data = fos_focus_sources[[i]], aes(x = x, y = y),
+            color = fos_focus_source_colors[i], size = 1.5) +
+        geom_polygon(data = fos_focus_polygons,
+            aes(x = x, y = y, group = patch),
+            fill = NA, color = "black", linewidth = 0.4) +
+        geom_polygon(data = fos_focus_polygon,
+            aes(x = x, y = y, group = patch),
+            fill = NA, color = "black", linewidth = 1) +
+        scale_fill_gradient(low = "white", high = "red", name = fos_focus_legends[i]) +
+        labs(title = fos_focus_titles[i])
+})
+
+fos_focus_overview <- patchwork::wrap_plots(fos_focus_maps, ncol = 2) +
+    patchwork::plot_annotation(
+        title = paste0("Fos — spatial context around patch ", fos_focus_patch),
+        tag_levels = "A"
+    )
+fos_focus_overview
+```
+
+Figure \@ref(fig:enriched-grid-fos-region-residuals) compares the extended-model
+residuals across patch configurations and neighborhood sizes. Each partition
+is refitted once to recover residuals with the original total-count
+normalization. Local Moran tests cover all epithelial cells for Fos before
+zooming, with BH correction across cells separately for each scenario. Patch
+outlines and $\Delta I$ labels use the cached global results, retaining BH
+correction across all patch-gene pairs within each scenario.
+
+```{r enriched-grid-fos-region-local}
+fos_focus_local_grid <- dplyr::bind_rows(lapply(npatches_values, function(n) {
+    configuration_patch <- enriched_grid$results[[as.character(n)]]$patch
+    fit <- patchDE(
+        y = t(assay(spe, "counts")[, use, drop = FALSE]),
+        df = enriched_predictors, patch = configuration_patch,
+        method = "hasty", pearson = TRUE, tot = enriched_grid$totals,
+        return_residuals = TRUE
+    )
+    dplyr::bind_rows(lapply(grid_k_values, function(k_value) {
+        getMoranLocal(
+            residuals = fit$residuals[, "Fos", drop = FALSE], xy = enriched_xy,
+            patch = configuration_patch, k = k_value,
+            inference_method = "ols", df = enriched_predictors,
+            p_adjust_method = "BH", adjustment_scope = "global"
+        ) |>
+            dplyr::mutate(npatches = n, k = k_value)
+    }))
+})) |>
+    dplyr::mutate(
+        k = factor(k, levels = grid_k_values),
+        local_significant = !is.na(p_adjusted) & p_adjusted < 0.05
+    )
+
+fos_focus_grid_centroids <- fos_focus_grid_polygons |>
+    dplyr::group_by(npatches, k, patch, delta_i) |>
+    dplyr::summarise(x = mean(x), y = mean(y), .groups = "drop")
+```
+
+```{r enriched-grid-fos-region-residuals, fig.width=12, fig.height=12, fig.align='center', fig.cap="Extended-model Fos residual–lag quadrants in the same region across all nine scenarios. Columns show the requested number of patches and rows show k. Colors identify quadrants; full opacity indicates BH-adjusted local Moran p < 0.05. Solid patch outlines indicate significant global Moran tests and dotted outlines non-significant tests. Labels show global Delta I at polygon centroids. All panels share the same spatial window."}
+#| fig-width: 12
+#| fig-height: 12
+fos_focus_residual_map <- fos_focus_base +
+    geom_point(data = fos_focus_local_grid,
+        aes(x = x, y = y, fill = quadrant, alpha = local_significant),
+        shape = 21, size = 1.3) +
+    geom_polygon(data = fos_focus_grid_polygons,
+        aes(x = x, y = y, group = patch, linetype = moran_significant),
+        fill = NA, color = "black", linewidth = 0.7) +
+    geom_text(data = fos_focus_grid_centroids,
+        aes(x = x, y = y, label = round(delta_i, 2)), size = 3, na.rm = TRUE) +
+    facet_grid(k ~ npatches, labeller = label_both) +
+    scale_fill_manual(values = quadrant_colors, na.value = "grey75", name = "Quadrant") +
+    scale_alpha_manual(values = c("FALSE" = 0.2, "TRUE" = 1),
+        labels = significance_labels, name = "Local Moran's I\nBH-adjusted p < 0.05") +
+    scale_linetype_manual(values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = significance_labels, name = "Global Moran's I\nBH-adjusted p < 0.05") +
+    focus_line_guide +
+    theme(legend.position = "bottom", legend.box = "vertical") +
+    labs(title = "Fos residual spatial structure", subtitle = "Labels: patch Delta I")
+fos_focus_residual_map
+```
+
+Within the selected patch at `npatches = 50` and `k = 10`, a high–high residual
+cluster remains visible along its right-hand edge. The grid shows whether this
+localized pattern persists when the partition or neighborhood size changes.
+
+Figure \@ref(fig:enriched-grid-fos-region-effects) shows the adjusted
+association with `X`. Coefficients and their p-values depend on the partition,
+but not on the Moran neighborhood size, so each partition is shown once.
+The three maps use a common coefficient color scale and retain the original
+BH correction across patch-gene pairs for each partition.
+
+```{r enriched-grid-fos-region-effects, fig.width=12, fig.height=5, fig.align='center', fig.cap="Adjusted Fos associations with X in the same region for the three patch configurations. Colors show X coefficients on a common scale centered at zero. Solid patch outlines indicate BH-adjusted coefficient p < 0.05; dotted outlines indicate non-significant or non-testable associations. Coefficients are fitted once per partition and do not depend on k. All maps share the spatial window of the context and residual figures."}
+#| fig-width: 12
+#| fig-height: 5
+fos_focus_effect_polygons <- fos_focus_grid_polygons |>
+    dplyr::filter(k == fos_focus_k) |>
+    dplyr::left_join(
+        robustness_effects |>
+            dplyr::filter(model == model_levels[2], gene == "Fos") |>
+            dplyr::select(npatches, patch, estimate, p_adjusted_est),
+        by = c("npatches", "patch")
+    ) |>
+    dplyr::mutate(model_significant = !is.na(p_adjusted_est) & p_adjusted_est < 0.05)
+
+fos_focus_effect_map <- fos_focus_base +
+    geom_polygon(data = fos_focus_effect_polygons,
+        aes(x = x, y = y, group = patch, fill = estimate,
+            linetype = model_significant), color = "black", linewidth = 0.7) +
+    facet_grid(~ npatches, labeller = label_both) +
+    scale_fill_gradient2(low = "blue", mid = "white", high = "red",
+        midpoint = 0, na.value = "grey75", name = "X coefficient") +
+    scale_linetype_manual(values = c("FALSE" = "dotted", "TRUE" = "solid"),
+        labels = significance_labels, name = "BH-adjusted p < 0.05") +
+    focus_line_guide +
+    theme(legend.position = "bottom") +
+    labs(title = "Fos adjusted association with immune neighbors")
+fos_focus_effect_map
+```
+
+These figures are exploratory: coherent residual clusters identify where the
+current model still struggles, but do not identify their cause. Comparing these
+clusters with expression and the included predictors can suggest hypotheses
+about additional cell states or tissue features, or nonlinear relationships
+with the existing covariates. Such hypotheses can guide a further model
+revision, followed by the same residual diagnostics; the spatial pattern alone
+does not establish which additional covariate is needed.
+
+### How does adjustment change patch-level associations with X?
+
+We now summarize how covariate adjustment changes patch-gene associations
+with `X`. Retained, lost, and gained refer to BH-adjusted coefficient p-values 
+below 0.05. Sign reversals are counted among associations significant in both 
+models. The median absolute coefficient change is descriptive and uses all 
+estimable pairs, including non-significant ones.
+
+```{r enriched-grid-effect-summary}
+robustness_effect_pairs <- robustness_effects |>
+    dplyr::filter(model == model_levels[1]) |>
+    dplyr::select(-model) |>
+    dplyr::inner_join(
+        robustness_effects |>
+            dplyr::filter(model == model_levels[2]) |>
+            dplyr::select(-model),
+        by = c("npatches", "patch", "gene"),
+        suffix = c("_original", "_enriched")
+    ) |>
+    dplyr::filter(
+        is.finite(estimate_original), is.finite(estimate_enriched),
+        is.finite(p_adjusted_est_original), is.finite(p_adjusted_est_enriched)
+    ) |>
+    dplyr::mutate(
+        significant_original = p_adjusted_est_original < 0.05,
+        significant_enriched = p_adjusted_est_enriched < 0.05
+    )
+robustness_effect_summary <- robustness_effect_pairs |>
+    dplyr::group_by(npatches) |>
+    dplyr::summarise(
+        n_estimable = dplyr::n(),
+        retained = sum(significant_original & significant_enriched),
+        lost = sum(significant_original & !significant_enriched),
+        gained = sum(!significant_original & significant_enriched),
+        sign_reversals = sum(significant_original & significant_enriched &
+            sign(estimate_original) != sign(estimate_enriched)),
+        median_abs_change = median(abs(estimate_enriched - estimate_original)),
+        .groups = "drop"
+    )
+knitr::kable(robustness_effect_summary, digits = 3,
+    col.names = c("Requested patches", "Estimable pairs", "Retained", "Lost", "Gained",
+        "Sign reversals (retained)", "Median |change in beta|"),
+    caption = "Sensitivity of the association with X to covariate adjustment.")
+```
+
+Across the three partitions,
+`r sum(robustness_effect_summary$sign_reversals)` retained associations reverse
+sign after adjustment. The balance of retained, lost, and newly significant
+associations nevertheless varies with patch size. These counts are not
+repeated tests of identical spatial units: changing the partition changes
+the within-patch samples and the multiple-testing families. Smaller patches
+also have fewer cells and more non-testable pairs. The grid therefore assesses
+sensitivity to spatial scale, rather than identifying a uniquely correct
+number of patches or proving that spatial confounding has been removed.
+
+### Are the genes associated with X consistent across patch configurations?
+
+We now compare the biological association results across the three requested
+patch configurations. A gene enters a set when at least one patch has a
+finite coefficient for `X` and a BH-adjusted coefficient p-value below 0.05.
+We use the extended model as the main analysis and the X-only model as a
+reference. Changing `k` does not change these association sets, but it can
+change the accompanying Moran classification, examined below.
+
+```{r enriched-grid-x-gene-concordance-data}
+robustness_x_gene_summary <- robustness_effects |>
+    dplyr::mutate(
+        testable = is.finite(estimate) & is.finite(p_adjusted_est),
+        significant = testable & dplyr::coalesce(p_adjusted_est < 0.05, FALSE)
+    ) |>
+    dplyr::group_by(model, npatches, gene) |>
+    dplyr::summarise(
+        n_tested_patches = sum(testable),
+        n_significant_patches = sum(significant),
+        n_positive_significant = sum(significant & estimate > 0, na.rm = TRUE),
+        n_negative_significant = sum(significant & estimate < 0, na.rm = TRUE),
+        .groups = "drop"
+    ) |>
+    dplyr::mutate(
+        detected = n_significant_patches > 0,
+        fraction_significant = ifelse(n_tested_patches > 0,
+            n_significant_patches / n_tested_patches, NA_real_)
+    )
+robustness_x_common_genes <- robustness_x_gene_summary |>
+    dplyr::filter(n_tested_patches > 0) |>
+    dplyr::count(gene, name = "n_model_partitions") |>
+    dplyr::filter(n_model_partitions == length(model_levels) * length(npatches_values)) |>
+    dplyr::pull(gene)
+robustness_x_gene_summary <- robustness_x_gene_summary |>
+    dplyr::filter(gene %in% robustness_x_common_genes)
+
+robustness_x_gene_sets <- robustness_x_gene_summary |>
+    dplyr::mutate(model = factor(model, levels = model_levels)) |>
+    dplyr::group_by(model, npatches) |>
+    dplyr::summarise(
+        genes = list(gene[detected]), n_genes = sum(detected), .groups = "drop"
+    ) |>
+    dplyr::arrange(model, npatches) |>
+    dplyr::mutate(
+        set_id = paste(model, npatches, sep = "/")
+    )
+# Compare both within-model robustness and agreement with the X-only reference.
+robustness_x_gene_overlap <- dplyr::bind_rows(lapply(
+    seq_len(nrow(robustness_x_gene_sets)), function(i) {
+        dplyr::bind_rows(lapply(seq_len(nrow(robustness_x_gene_sets)), function(j) {
+            a <- robustness_x_gene_sets$genes[[i]]
+            b <- robustness_x_gene_sets$genes[[j]]
+            n_shared <- length(intersect(a, b))
+            n_union <- length(union(a, b))
+            n_smaller <- min(length(a), length(b))
+            data.frame(
+                set_a = robustness_x_gene_sets$set_id[i],
+                set_b = robustness_x_gene_sets$set_id[j],
+                model_a = as.character(robustness_x_gene_sets$model[i]),
+                model_b = as.character(robustness_x_gene_sets$model[j]),
+                npatches_a = robustness_x_gene_sets$npatches[i],
+                npatches_b = robustness_x_gene_sets$npatches[j],
+                n_genes_a = length(a), n_genes_b = length(b), n_shared = n_shared,
+                jaccard = if (n_union > 0) n_shared / n_union else NA_real_,
+                fraction_smaller_shared = if (n_smaller > 0) {
+                    n_shared / n_smaller
+                } else {
+                    NA_real_
+                }
+            )
+        }))
+    }
+))
+
+robustness_x_gene_recurrence <- robustness_x_gene_summary |>
+    dplyr::group_by(model, gene) |>
+    dplyr::summarise(
+        n_configurations_detected = sum(detected),
+        .groups = "drop"
+    )
+robustness_x_gene_core <- robustness_x_gene_recurrence |>
+    dplyr::filter(n_configurations_detected == length(npatches_values)) |>
+    dplyr::arrange(model, gene)
+robustness_x_extended_core <- robustness_x_gene_core |>
+    dplyr::filter(model == model_levels[2])
+robustness_x_reference_overlap <- robustness_x_gene_overlap |>
+    dplyr::filter(model_a == model_levels[2], model_b == model_levels[2],
+        npatches_a == 50, npatches_b == 200)
+robustness_x_model_comparison <- robustness_x_gene_overlap |>
+    dplyr::filter(model_a == model_levels[1], model_b == model_levels[2],
+        npatches_a == npatches_b) |>
+    dplyr::transmute(
+        npatches = npatches_a, original = n_genes_a, extended = n_genes_b,
+        retained = n_shared, lost = n_genes_a - n_shared,
+        gained = n_genes_b - n_shared
+    )
+```
+
+All sets use the same `r length(robustness_x_common_genes)` eligible genes.
+Full gene lists are retained in `robustness_x_gene_sets`, with patch counts and
+association directions in `robustness_x_gene_summary`. Pairwise set overlap
+remains available in `robustness_x_gene_overlap`.
+
+The extended model identifies
+`r paste(sprintf("%s genes with %s requested patches", robustness_x_model_comparison$extended, robustness_x_model_comparison$npatches), collapse = "; ")`.
+Of these, `r nrow(robustness_x_extended_core)` genes are found in all three
+configurations: `r paste(robustness_x_extended_core$gene, collapse = ", ")`.
+The X-only reference has
+`r sum(robustness_x_gene_core$model == model_levels[1])` genes found in all three
+configurations. 
+
+Figure \@ref(fig:enriched-grid-pp-summary) puts these association results back
+into the joint diagnostic view introduced by the pp-plots. Columns show the
+requested number of patches and rows show `k`. Open points represent the
+X-only model, filled points the extended model, and arrows connect the same
+patch-gene pair.
+Colors identify the four significance quadrants. The green upper-left quadrant
+identifies significant associations with `X` without detected residual spatial
+autocorrelation. This is a more reassuring diagnostic outcome, but a
+non-significant Moran test does not establish that spatial dependence is absent.
+
+```{r enriched-grid-pp-summary-data}
+# Reconstruct the standard DE input from each full precalculated coefficient table.
+# Retain missing entries and the complete family for BH adjustment before matching.
+grid_pp_de <- function(effects) {
+    genes <- unique(effects$gene)
+    patches <- unique(effects$patch)
+    stopifnot(!anyDuplicated(effects[c("gene", "patch")]))
+    empty <- matrix(NA_real_, length(genes), length(patches),
+        dimnames = list(genes, patches))
+    estimates <- p_values <- empty
+    index <- cbind(match(effects$gene, genes), match(effects$patch, patches))
+    estimates[index] <- effects$estimate
+    p_values[index] <- effects$p_value_est
+    list(X = list(ests = estimates, pvals = p_values))
+}
+robustness_pp_de <- lapply(enriched_grid$results, function(configuration) {
+    lapply(model_levels, function(model_name) {
+        grid_pp_de(configuration$effects[configuration$effects$model == model_name, ])
+    })
+})
+
+# npatches varies across columns; k varies across rows. Every comparison uses
+# the two models within one patch partition, not pairs from different partitions.
+robustness_pp_scenarios <- expand.grid(
+    npatches = npatches_values, k = grid_k_values
+)
+robustness_pp_plots <- Map(function(n, neighbors) {
+    configuration <- enriched_grid$results[[as.character(n)]]
+    models <- robustness_pp_de[[as.character(n)]]
+    moran <- configuration$moran
+    selected <- moran$k == neighbors & moran$gene %in% robustness_x_common_genes
+    plotMoranPPMigration(
+        de_1 = models[[1]], moran_1 = moran[selected & moran$model == model_levels[1], ],
+        de_2 = models[[2]], moran_2 = moran[selected & moran$model == model_levels[2], ],
+        predictor = "X", model_labels = model_levels, display_cap = 6
+    ) +
+        labs(title = sprintf("npatches = %d; k = %d", n, neighbors), subtitle = NULL,
+            x = if (neighbors == tail(grid_k_values, 1)) "-log10 Moran adjusted p" else NULL,
+            y = if (n == npatches_values[1]) "-log10 association adjusted p" else NULL) +
+        guides(alpha = "none", color = if (n == npatches_values[1] &&
+            neighbors == grid_k_values[1]) {
+            guide_legend(ncol = 2, override.aes = list(alpha = 1, shape = 16))
+        } else "none") +
+        theme(text = element_text(size = 9), panel.grid.minor = element_blank())
+}, robustness_pp_scenarios$npatches, robustness_pp_scenarios$k)
+```
+
+```{r enriched-grid-pp-summary, fig.width=12, fig.height=10, fig.cap="Joint association and residual diagnostics across spatial scales, drawn with plotMoranPPMigration(). Columns show npatches and rows show k. Axes show negative-log10 BH-adjusted p-values for residual Moran's I (horizontal) and the X coefficient (vertical). Open points show X-only fits; filled points show extended fits. Colors identify each point's significance quadrant. Small grey arrows connect only pairs with a significant association in at least one model; the other pairs remain as background points. Triangles mark scores greater than six, capped for display. In each annotation, the first two lines give quadrant totals in models 1 and 2, and the third counts actual A+/M+ to A+/M- paired transitions (A: association; M: Moran significance). All counts and classifications use uncapped p-values; BH adjustments are calculated over the full original families before selecting the displayed genes and valid common pairs."}
+patchwork::wrap_plots(
+    robustness_pp_plots, ncol = length(npatches_values), guides = "collect"
+) +
+    patchwork::plot_annotation(
+        title = "Association with X and residual spatial structure",
+        subtitle = "Open: X only; filled: extended model; arrows: model 1 to model 2"
+    ) & theme(legend.position = "bottom")
+```
+
+The upper-left quadrant should be considered alongside the number of
+associations retained, rather than as a target to maximize by changing the
+model. Covariate adjustment can move some associations into this quadrant,
+remove evidence for others, or leave residual structure among the retained
+associations. Changing `k` can alter their diagnostic classification without
+changing the fitted coefficient or its association p-value.
+
+## Model refinement and overfitting
+
+The model extensions explored here were motivated by patterns observed in the
+same dataset. Their evaluation is therefore exploratory: improved diagnostics
+may partly reflect adaptation to these data, and the reported p-values do not
+account for this model-selection process. Comparing spatial scales assesses
+sensitivity, but does not provide independent validation. Before further
+comparisons, define a limited set of biologically motivated candidate models
+and evaluation criteria, and report the alternatives examined. Validate the
+selected model on independent samples where possible; without such validation,
+conclusions remain provisional.
+
+Model refinement should have a specific biological rationale, while accepting
+that some residual spatial structure may remain. Distinguish widespread,
+persistent patterns from signals concentrated in only a few cells. In the latter
+case, first inspect cell quality, location, and influence on the diagnostics and
+estimated associations. Technical variability or a localized biological feature
+may call for targeted investigation rather than additional model complexity;
+the number of cells alone cannot distinguish these explanations. Excluding cells
+requires independent quality criteria, rather than their contribution to an
+unfavorable diagnostic. The aim is an interpretable, adequately supported model,
+rather than the elimination of every residual pattern.
+
+## Main findings {-}
+
+- **Main result.** Adding fibroblast- and stem-cell proximity reduces upper-tail
+  $\Delta I$ and the fraction of significant Moran tests in all nine settings,
+  while some associations with immune proximity lose significance and others
+  remain or emerge. Residual structure persists, including a localized Fos
+  cluster after adjustment.
+- **Interpretive limit.** These distances are proxies, and improved diagnostics
+  do not prove that confounding has been removed. Model refinement and evaluation
+  used the same data, risking overfitting; the reported p-values do not account
+  for model selection. Residual autocorrelation does not establish coefficient
+  bias, and a non-significant Moran test does not establish independence.
+- **Next step.** Prioritize associations supported across partitions and examine
+  the quality and influence of cells driving remaining patterns. Limit further
+  revisions to biologically motivated alternatives, accept that some residual
+  structure may remain, and seek independent validation rather than repeatedly
+  adapting the model to eliminate every diagnostic flag.
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```

@@ -59,7 +59,7 @@ as assay \code{residual_assay} in \code{tables(sd)[[table]]}. Default FALSE.}
 \item{residual_assay}{Character string naming the assay under which
 residuals are stored in \code{tables(sd)[[table]]} when
 \code{return_residuals = TRUE}. Matches the default \code{assay_name}
-expected by \code{\link{moranTest.sd}}. Default \code{"residuals"}.}
+expected by \code{\link{getMoranGlobal.sd}}. Default \code{"residuals"}.}
 
 \item{table}{Name or index of the table in \code{tables(sd)} to use.
 Default \code{1} (the first table).}
@@ -75,7 +75,7 @@ The input \code{sd}, with results attached:
 \itemize{
 \item \code{tables(sd)[[patch_table]]} is rebuilt with one row per gene,
 and every earlier result of \code{patchDE.sd()},
-\code{patchMetaAnalysis.sd()} and \code{moranTest.sd()} is removed
+\code{patchMetaAnalysis.sd()} and \code{getMoranGlobal.sd()} is removed
 from it. The results of \code{getPatches.sd()} are kept. For each
 predictor \code{<p>} of \code{patchDE()} (one per entry of
 \code{predictor_cols}, or per model-matrix column for factors) it
@@ -136,5 +136,5 @@ assay(patches, "pval_distance_to_fibroblast")[1:5, 1:5]
 \code{\link{patchDE}},
 \code{\link{patchDE.spe}},
 \code{\link{patchMetaAnalysis.sd}},
-\code{\link{moranTest.sd}}
+\code{\link{getMoranGlobal.sd}}
 }

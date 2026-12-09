@@ -4,6 +4,11 @@ export(addSubset.sd)
 export(embedCellNeighborhoods)
 export(embedCellNeighborhoods.sd)
 export(embedCellNeighborhoods.spe)
+export(getMoranGlobal)
+export(getMoranGlobal.sd)
+export(getMoranGlobal.spe)
+export(getMoranLocal)
+export(getMoranLocal.spe)
 export(getPatchAttributes)
 export(getPatchDiagnostics)
 export(getPatchPolys)
@@ -12,9 +17,6 @@ export(getPatches.sd)
 export(getPatches.spe)
 export(hastyDE)
 export(limmaDE)
-export(moranTest)
-export(moranTest.sd)
-export(moranTest.spe)
 export(nearestNeighborGraph)
 export(neighbor_colMeans)
 export(patchDE)
@@ -24,47 +26,75 @@ export(patchMetaAnalysis)
 export(patchMetaAnalysis.sd)
 export(patchMetaAnalysis.spe)
 export(pearsonResiduals)
+export(plotMoranLocal)
+export(plotMoranPP)
+export(plotMoranPPMigration)
+export(plotMoranQuadrants)
+export(plotMoranResiduals)
+export(plotMoranScatter)
 export(plotPatchIterations)
 export(runInteractivePlotter)
 export(spe_to_spatialdata)
 export(summarizeSubgroups)
 import(Matrix)
-importFrom(FNN,get.knn)
-importFrom(FNN,get.knnx)
-importFrom(Matrix,Diagonal)
-importFrom(Matrix,rowSums)
-importFrom(Matrix,sparseMatrix)
-importFrom(Matrix,t)
-importFrom(S4Vectors,"metadata<-")
-importFrom(S4Vectors,metadata)
-importFrom(SingleCellExperiment,"reducedDim<-")
-importFrom(SingleCellExperiment,reducedDim)
-importFrom(SingleCellExperiment,reducedDimNames)
+importFrom(FNN,
+  get.knn,
+  get.knnx
+)
+importFrom(Matrix,
+  Diagonal,
+  rowSums,
+  sparseMatrix,
+  t
+)
+importFrom(S4Vectors,
+  "metadata<-",
+  metadata
+)
+importFrom(SingleCellExperiment,
+  "reducedDim<-",
+  reducedDim,
+  reducedDimNames
+)
 importFrom(SpatialExperiment,spatialCoords)
-importFrom(SummarizedExperiment,assay)
-importFrom(SummarizedExperiment,assayNames)
-importFrom(SummarizedExperiment,colData)
-importFrom(cli,cli_alert_info)
-importFrom(cli,cli_progress_bar)
-importFrom(cli,cli_progress_done)
-importFrom(cli,cli_progress_update)
-importFrom(data.table,data.table)
-importFrom(data.table,rbindlist)
+importFrom(SummarizedExperiment,
+  assay,
+  assayNames,
+  colData
+)
+importFrom(cli,
+  cli_alert_info,
+  cli_progress_bar,
+  cli_progress_done,
+  cli_progress_update
+)
+importFrom(data.table,
+  data.table,
+  rbindlist
+)
 importFrom(grDevices,chull)
-importFrom(igraph,add_edges)
-importFrom(igraph,components)
-importFrom(igraph,graph_from_adjacency_matrix)
-importFrom(igraph,make_empty_graph)
-importFrom(limma,eBayes)
-importFrom(limma,lmFit)
-importFrom(limma,residuals.MArrayLM)
+importFrom(igraph,
+  add_edges,
+  components,
+  graph_from_adjacency_matrix,
+  make_empty_graph
+)
+importFrom(limma,
+  eBayes,
+  lmFit,
+  residuals.MArrayLM
+)
 importFrom(methods,is)
-importFrom(spatstat.geom,nndist)
-importFrom(spatstat.geom,nnwhich)
-importFrom(stats,cov)
-importFrom(stats,kmeans)
-importFrom(stats,model.matrix)
-importFrom(stats,pnorm)
-importFrom(stats,pt)
-importFrom(stats,sd)
-importFrom(stats,var)
+importFrom(spatstat.geom,
+  nndist,
+  nnwhich
+)
+importFrom(stats,
+  cov,
+  kmeans,
+  model.matrix,
+  pnorm,
+  pt,
+  sd,
+  var
+)

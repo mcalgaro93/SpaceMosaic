@@ -177,7 +177,7 @@
 }
 
 # Rebuild the patch table `y` with one row per gene in `genes`, dropping the
-# results of patchDE.sd(), patchMetaAnalysis.sd() and moranTest.sd() (assays,
+# results of patchDE.sd(), patchMetaAnalysis.sd() and getMoranGlobal.sd() (assays,
 # the "W" reducedDim, `moran_` colData columns and their metadata) while
 # keeping those of getPatches.sd().
 .patchTableReset <- function(y, genes) {
@@ -189,7 +189,7 @@
     rd <- SingleCellExperiment::reducedDims(y)
     SingleCellExperiment::reducedDims(out) <- rd[names(rd) != "W"]
     md <- S4Vectors::metadata(y)
-    md$SpaceMosaic[c("patchDE", "subgroups_summary", "moranTest")] <- NULL
+    md$SpaceMosaic[c("patchDE", "subgroups_summary", "getMoranGlobal")] <- NULL
     S4Vectors::metadata(out) <- md
     .sdAnnotate(out, spatialdataR::region(y), spatialdataR::instance_key(y),
                 spatialdataR::instances(y))
@@ -692,7 +692,7 @@ getPatches.sd <- function(sd, X, npatches,
 #' @param residual_assay Character string naming the assay under which
 #'   residuals are stored in \code{tables(sd)[[table]]} when
 #'   \code{return_residuals = TRUE}. Matches the default \code{assay_name}
-#'   expected by \code{\link{moranTest.sd}}. Default \code{"residuals"}.
+#'   expected by \code{\link{getMoranGlobal.sd}}. Default \code{"residuals"}.
 #' @param patch_table Name of the patch table of \code{sd} created by
 #'   \code{getPatches.sd()}, where results are stored. Default
 #'   \code{"patches"}.
@@ -703,7 +703,7 @@ getPatches.sd <- function(sd, X, npatches,
 #'   \itemize{
 #'     \item \code{tables(sd)[[patch_table]]} is rebuilt with one row per gene,
 #'       and every earlier result of \code{patchDE.sd()},
-#'       \code{patchMetaAnalysis.sd()} and \code{moranTest.sd()} is removed
+#'       \code{patchMetaAnalysis.sd()} and \code{getMoranGlobal.sd()} is removed
 #'       from it. The results of \code{getPatches.sd()} are kept. For each
 #'       predictor \code{<p>} of \code{patchDE()} (one per entry of
 #'       \code{predictor_cols}, or per model-matrix column for factors) it
@@ -739,7 +739,7 @@ getPatches.sd <- function(sd, X, npatches,
 #' \code{\link{patchDE}},
 #' \code{\link{patchDE.spe}},
 #' \code{\link{patchMetaAnalysis.sd}},
-#' \code{\link{moranTest.sd}}
+#' \code{\link{getMoranGlobal.sd}}
 #'
 #' @examplesIf requireNamespace("spatialdataR", quietly = TRUE)
 #' library(SpatialExperiment)
@@ -1098,12 +1098,13 @@ patchMetaAnalysis.sd <- function(
     .sdSetTable(sd, patch_table, patch_sce)
 }
 
-#' Moran's I test on a SpatialData object
+#' Calculate global Moran's I for a SpatialData object
 #'
-#' moranTest() method for \code{SpatialData} objects. Extracts residuals from
-#' the specified assay of \code{tables(sd)[[table]]} and spatial coordinates from
-#' the shapes or labels element it annotates, dispatches to \code{moranTest}, and stores
-#' the results in the patch table created by \code{getPatches.sd()}.
+#' getMoranGlobal() method for \code{SpatialData} objects. Extracts residuals
+#' from the specified assay of \code{tables(sd)[[table]]} and spatial
+#' coordinates from the shapes or labels element it annotates, dispatches to
+#' [getMoranGlobal()], and stores the results in the patch table created by
+#' \code{getPatches.sd()}.
 #'
 #' @param sd A \code{SpatialData} object.
 #' @param assay_name Character; name of the assay in \code{tables(sd)[[table]]}
@@ -1111,28 +1112,37 @@ patchMetaAnalysis.sd <- function(
 #'   \code{"residuals"}.
 #' @param patch_column Name of the column in `colData(tables(sd)[[table]])` where patch
 #'   assignments are stored. Default `"patch"`.
+#' @param predictor_cols Character vector naming the columns of
+#'   `colData(tables(sd)[[table]])` used as predictors in the fitted
+#'   regression, as in [patchDE.sd()]. Required for
+#'   `inference_method = "ols"`; otherwise must be NULL. An empty character
+#'   vector specifies an intercept-only model.
 #' @param patch_table Name of the patch table of `sd` created by
 #'   `getPatches.sd()`, where results are stored. Default `"patches"`.
 #' @inheritParams embedCellNeighborhoods.sd
-#' @inheritParams moranTest.spe
-#' @return The input `sd`, with the results of `moranTest()` attached to
+#' @inheritParams getMoranGlobal.spe
+#' @inherit getMoranGlobal details
+#' @return The input `sd`, with the results of `getMoranGlobal()` attached to
 #'   `tables(sd)[[patch_table]]`, replacing earlier ones:
 #'   \itemize{
 #'     \item the genes-by-patches assays `moran_observed`, `moran_expected`,
-#'       `moran_p_value`, `moran_p_adjusted` (observed and expected Moran's I,
-#'       raw and adjusted empirical p-values) and `moran_status`. A status of
-#'       `"ok"` indicates a completed test; non-testable inputs such as
-#'       constant or non-finite residuals have missing statistics and an
-#'       explanatory status. Genes or patches that were not tested are `NA`.
+#'       `moran_variance`, `moran_p_value`, `moran_p_adjusted` (observed
+#'       Moran's I, its null expectation and variance, raw and adjusted
+#'       p-values) and `moran_status`. A status of `"ok"` indicates a
+#'       completed calculation; non-testable inputs such as constant or
+#'       non-finite residuals have missing statistics and an explanatory
+#'       status. The variance is `NA` unless `inference_method = "ols"`, and
+#'       p-values are `NA` in descriptive mode (`n_permutations = 0` without
+#'       OLS). Genes or patches that were not tested are `NA`.
 #'     \item the `colData` columns `moran_n_cells` and `moran_effective_k`:
 #'       the number of cells and the number of neighbors used per patch.
-#'     \item `metadata()$SpaceMosaic$moranTest`: the cell table and assay
-#'       used and the graph, permutation and adjustment settings.
+#'     \item `metadata()$SpaceMosaic$getMoranGlobal`: the cell table and
+#'       assay used and the graph, inference and adjustment settings.
 #'   }
 #'   If the patch table has no rows yet (`patchDE.sd()` has not been run),
 #'   it is given one row per tested gene.
 #'
-#' @seealso \code{\link{moranTest}}, \code{\link{moranTest.spe}}
+#' @seealso [getMoranGlobal()], [getMoranGlobal.spe()]
 #'
 #' @importFrom SummarizedExperiment assayNames assay colData
 #'
@@ -1151,23 +1161,29 @@ patchMetaAnalysis.sd <- function(
 #'   predictor_cols = "distance_to_fibroblast",
 #'   return_residuals = TRUE
 #' )
-#' sd <- moranTest.sd(sd)
+#' sd <- getMoranGlobal.sd(sd,
+#'   inference_method = "ols", predictor_cols = "distance_to_fibroblast")
 #' patches <- table(sd, "patches")
 #' assay(patches, "moran_p_adjusted")[1:5, 1:5]
 #' @export
-moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k = 10L,
-                         n_permutations = 999L,
-                         alternative = c("greater", "less", "two.sided"),
-                         p_adjust_method = "BH",
-                         adjustment_scope = c("global", "patch", "gene"),
-                         table = 1,
-                         patch_table = "patches") {
+getMoranGlobal.sd <- function(sd, assay_name = "residuals",
+                              patch_column = "patch", k = 10L,
+                              inference_method = c("permutation", "ols"),
+                              n_permutations = 0L,
+                              alternative = c("greater", "less", "two.sided"),
+                              p_adjust_method = "BH",
+                              adjustment_scope = c("global", "patch", "gene"),
+                              verbose = TRUE, predictor_cols = NULL,
+                              BPPARAM = BiocParallel::SerialParam(),
+                              table = 1,
+                              patch_table = "patches") {
 
     .require_spatialdataR()
     .check_sd(sd)
     sce <- spatialdataR::table(sd, table)
     # Stored in the metadata, so keep the name rather than an index.
     if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
+    inference_method <- match.arg(inference_method)
     alternative <- match.arg(alternative)
     adjustment_scope <- match.arg(adjustment_scope)
 
@@ -1185,16 +1201,35 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
                    patch_column, paste(colnames(colData(sce)), collapse = ", ")))
     }
 
+    df <- NULL
+    if (inference_method == "ols") {
+      if (is.null(predictor_cols) || !is.character(predictor_cols) ||
+          anyNA(predictor_cols) || anyDuplicated(predictor_cols)) {
+        stop("predictor_cols must be a character vector of colData names.")
+      }
+      missing_cols <- setdiff(predictor_cols, colnames(colData(sce)))
+      if (length(missing_cols) > 0L) {
+        stop("The following predictor_cols are not columns of colData(tables(sd)[[table]]): ",
+             paste(missing_cols, collapse = ", "))
+      }
+      df <- as.data.frame(colData(sce)[, predictor_cols, drop = FALSE])
+    } else if (!is.null(predictor_cols)) {
+      stop("predictor_cols is only used when inference_method = 'ols'.")
+    }
+
     patch_sce <- spatialdataR::table(sd, patch_table)
 
-    res <- moranTest(residuals = t(assay(sce, assay_name)),
-                     xy = .sdCoords(sd, sce),
-                     patch = colData(sce)[[patch_column]],
-                     k = k,
-                     n_permutations = n_permutations,
-                     alternative = alternative,
-                     p_adjust_method = p_adjust_method,
-                     adjustment_scope = adjustment_scope)
+    res <- getMoranGlobal(residuals = t(assay(sce, assay_name)),
+                          xy = .sdCoords(sd, sce),
+                          patch = colData(sce)[[patch_column]],
+                          k = k,
+                          inference_method = inference_method,
+                          n_permutations = n_permutations,
+                          alternative = alternative,
+                          p_adjust_method = p_adjust_method,
+                          adjustment_scope = adjustment_scope,
+                          verbose = verbose, df = df,
+                          BPPARAM = BPPARAM)
 
     if (nrow(patch_sce) == 0) {
         patch_sce <- .patchTableReset(patch_sce, unique(res$gene))
@@ -1205,7 +1240,8 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
     patches <- unique(res$patch)
     idx <- cbind(match(res$gene, genes), match(res$patch, patches))
     mats <- list()
-    for (stat in c("observed", "expected", "p_value", "p_adjusted", "status")) {
+    for (stat in c("observed", "expected", "variance", "p_value",
+                   "p_adjusted", "status")) {
         m <- matrix(NA, length(genes), length(patches),
                     dimnames = list(genes, patches))
         storage.mode(m) <- storage.mode(res[[stat]])
@@ -1220,10 +1256,12 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
     patch_sce$moran_n_cells <- first$n_cells[i]
     patch_sce$moran_effective_k <- first$effective_k[i]
 
-    S4Vectors::metadata(patch_sce)$SpaceMosaic$moranTest <- list(
+    S4Vectors::metadata(patch_sce)$SpaceMosaic$getMoranGlobal <- list(
         table = table,
         assay_name = assay_name,
         k = k,
+        inference_method = inference_method,
+        predictor_cols = predictor_cols,
         n_permutations = n_permutations,
         alternative = alternative,
         p_adjust_method = p_adjust_method,
@@ -1231,4 +1269,3 @@ moranTest.sd <- function(sd, assay_name = 'residuals', patch_column = "patch", k
     )
     .sdSetTable(sd, patch_table, patch_sce)
 }
-

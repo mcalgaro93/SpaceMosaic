@@ -15,7 +15,8 @@ patchDE.spe(
   resid_mse = FALSE,
   return_residuals = FALSE,
   residual_assay = "residuals",
-  verbose = TRUE
+  verbose = TRUE,
+  BPPARAM = BiocParallel::SerialParam()
 )
 }
 \arguments{
@@ -50,16 +51,19 @@ mean-variance trend. Default FALSE.}
 residual mean squared errors, which are carried through in the \code{de}
 element. Default FALSE.}
 
-\item{return_residuals}{Logical; if TRUE, the cells-by-genes residual matrix
-produced by \code{patchDE()} is transposed to genes-by-cells and stored
+\item{return_residuals}{Logical; if TRUE, per-patch residuals are assembled
+directly into a genes-by-cells matrix and stored
 as assay \code{residual_assay} in the returned \code{spe}. Default FALSE.}
 
 \item{residual_assay}{Character string naming the assay under which
 residuals are stored in \code{spe} when \code{return_residuals = TRUE}.
 Matches the default \code{assay_name} expected by
-\code{\link{moranTest.spe}}. Default \code{"residuals"}.}
+\code{\link{getMoranGlobal.spe}}. Default \code{"residuals"}.}
 
 \item{verbose}{Logical; show a progress bar over patches. Default TRUE.}
+
+\item{BPPARAM}{A \link[BiocParallel:BiocParallelParam]{BiocParallel::BiocParallelParam} object controlling
+patch-level parallelization. By default patches are processed serially.}
 }
 \value{
 A named list:
@@ -81,9 +85,10 @@ in a \code{SpatialExperiment} object and returns the raw results alongside
 the object they were computed from.
 }
 \details{
-The expression matrix is extracted from \code{assay(spe, assay)} and
-transposed from genes-by-cells to cells-by-genes before being passed to
-\code{patchDE()}. Predictor variables are taken from \code{colData(spe)},
+The expression matrix from \code{assay(spe, assay)} stays genes-by-cells.
+A shared engine with \code{patchDE()} subsets one patch at a time and
+transposes only that slice for the DE backend. \code{BPPARAM} controls
+patch-level parallelization. Predictor variables are taken from \code{colData(spe)},
 and patch assignments from \code{colData(spe)[[patch_column]]}.
 
 Differential expression is run on every non-missing patch in \code{spe},
@@ -114,5 +119,5 @@ head(de_result$de$distance_to_fibroblast$pvals)
 \seealso{
 \code{\link{patchDE}},
 \code{\link{patchMetaAnalysis.spe}},
-\code{\link{moranTest.spe}}
+\code{\link{getMoranGlobal.spe}}
 }
