@@ -78,6 +78,7 @@ Default \code{1} (the first table).}
 
 \item{patch_table}{Name of the patch table of \code{sd} created by
 \code{getPatches.sd()}, whose patches (columns) the results table gets.
+Only these patches are analysed; cells of other patches are left out.
 Default \code{"patches"}.}
 
 \item{moran_table}{Name of the table where results are stored. Default

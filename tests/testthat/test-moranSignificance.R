@@ -71,6 +71,10 @@ test_that("combined panels collect one significance legend without captions", {
   })
   combined <- patchwork::wrap_plots(plots,ncol=2,guides="collect") &
     ggplot2::theme(legend.position="bottom")
+  # Rendering the grob measures text on a graphics device; use a null one so
+  # that R does not open its default device, which writes Rplots.pdf.
+  grDevices::pdf(NULL)
+  on.exit(grDevices::dev.off(), add = TRUE)
   grob <- expect_warning(patchwork::patchworkGrob(combined),NA)
   text_labels <- function(g) {
     c(if (inherits(g,"text")) as.character(g$label),

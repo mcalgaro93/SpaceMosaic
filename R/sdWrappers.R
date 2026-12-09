@@ -1,10 +1,18 @@
 # Internal helpers -----------------------------------------------------------
 
-# spatialdataR is only suggested: require it when a function needs it.
+# spatialdataR, and sf, duckspatial and DBI, which the helpers below use to
+# read and write shapes, are only suggested: require them when a function
+# needs them.
 .require_spatialdataR <- function() {
-    if (!requireNamespace("spatialdataR", quietly = TRUE)) {
-        msg <- paste("The 'spatialdataR' package is required to use this function.",
-                     "Please install it with 'BiocManager::install(\"spatialdataR\")'.")
+    pkgs <- c("spatialdataR", "sf", "duckspatial", "DBI")
+    missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1),
+                            quietly = TRUE)]
+    if (length(missing) > 0) {
+        msg <- paste0(
+            "The package(s) ", paste0("'", missing, "'", collapse = ", "),
+            " are required to use this function. Please install them with ",
+            "'BiocManager::install(c(",
+            paste0("\"", missing, "\"", collapse = ", "), "))'.")
         cli::cli_abort(c("x" = msg))
     }
     invisible(TRUE)
@@ -75,8 +83,9 @@
         # spatialdataR matches tables to a shapes element without a declared
         # instance key by row position whenever it reads or stores a table,
         # dropping the geometries whose position is not an instance ID.
-        undeclared <- !region %in% label_names && is.null(
-            spatialdataR::meta(spatialdataR::shapes(sd)[[region]])$instance_key)
+        undeclared <- !region %in% label_names && is.null(tryCatch(
+            spatialdataR::instance_key(spatialdataR::shapes(sd)[[region]]),
+            error = function(e) NULL))
         stop(sum(is.na(idx)), " cell(s) in the table have no matching ",
              "geometry or label in element '", region, "'.",
              if (undeclared) paste0(
@@ -527,8 +536,8 @@ addSubset.sd <- function(sd, value, table, shape) {
 #'     \item `shapes(sd)[[patch_shape]]`: one polygon per patch (the convex hull of its cells), with a `patch` column
 #'       holding the patch ID, which is also its instance ID. Patches with
 #'       fewer than three cells have no polygon.
-#'     \item `tables(sd)[[patch_table]]`: a `SingleCellExperiment` with no rows and one column per non-empty
-#'       patch, named by patch ID, that annotates `shapes(sd)[[patch_shape]]`
+#'     \item `tables(sd)[[patch_table]]`: a `SingleCellExperiment` with no rows and one column per patch
+#'       with a polygon, named by patch ID, that annotates `shapes(sd)[[patch_shape]]`
 #'       with `patch` as instance key. It holds:
 #'       \itemize{
 #'         \item in its `colData`, if `patch_diagnostics = TRUE`, the columns
@@ -544,9 +553,18 @@ addSubset.sd <- function(sd, value, table, shape) {
 #'           `getPatchDiagnostics()`.
 #'       }
 #'   }
-#'   Other tables annotating `shapes(sd)[[patch_shape]]`, such as the results
-#'   tables of [patchDE.sd()], [patchMetaAnalysis.sd()] and
-#'   [getMoranGlobal.sd()] for earlier patches, are removed with a message.
+#'   Results of earlier patches are removed with a message: other tables
+#'   annotating `shapes(sd)[[patch_shape]]`, such as the results tables of
+#'   [patchDE.sd()], [patchMetaAnalysis.sd()] and [getMoranGlobal.sd()], the
+#'   results tables computed from an earlier `tables(sd)[[patch_table]]`,
+#'   whichever polygons it annotated, and the meta-analyses of those DE
+#'   results.
+#'   If no patch has three or more cells, a warning is given, and the
+#'   earlier `tables(sd)[[patch_table]]` and `shapes(sd)[[patch_shape]]` are
+#'   removed as well, so that only the patch assignments are stored.
+#'
+#'   `patch_table` must differ from `table`, and `patch_shape` from the
+#'   element that `tables(sd)[[table]]` annotates.
 #'
 #' @seealso [getPatches()], [getPatchDiagnostics()], [getPatchPolys()],
 #'   [getPatches.spe()]
@@ -604,6 +622,24 @@ getPatches.sd <- function(sd, X, npatches,
     .check_sd(sd)
     sce <- spatialdataR::table(sd, table)
     xy <- .sdCoords(sd, sce)
+
+    # The patch table and polygons must not overwrite the cell table or the
+    # cell geometries.
+    table_name <- if (is.numeric(table)) {
+        spatialdataR::tableNames(sd)[table]
+    } else {
+        table
+    }
+    .checkTableName(patch_table, "patch_table", not = table_name)
+    if (!is.character(patch_shape) || length(patch_shape) != 1L ||
+        is.na(patch_shape) || !nzchar(patch_shape)) {
+        stop("`patch_shape` must be a single non-empty character string.")
+    }
+    if (patch_shape %in% spatialdataR::region(sce)) {
+        stop("`patch_shape` must differ from the element the cell table ",
+             "annotates ('", patch_shape, "'), whose geometries it would ",
+             "replace.")
+    }
 
     if (length(X) == 0) {
         stop("`X` must be a non-empty character vector of colData names.")
@@ -665,9 +701,36 @@ getPatches.sd <- function(sd, X, npatches,
     SummarizedExperiment::colData(sce)[[patch_column]] <- patch_vec
     sd <- .sdSetTable(sd, table, sce)
 
+    # Results of earlier patches no longer match the new ones: the tables
+    # annotating the polygons replaced below, the results computed from the
+    # patch table replaced below (which may have annotated other polygons),
+    # and the meta-analyses of those DE results.
+    tabs <- spatialdataR::tableNames(sd)
+    stale <- c(
+        tabs[vapply(tabs, function(t)
+            patch_shape %in% spatialdataR::region(spatialdataR::table(sd, t)),
+            logical(1))],
+        .sdTablesFrom(sd, "patchDE", "patch_table", patch_table),
+        .sdTablesFrom(sd, "getMoranGlobal", "patch_table", patch_table)
+    )
+    stale <- c(stale, unlist(lapply(stale, function(t)
+        .sdTablesFrom(sd, "patchMetaAnalysis", "de_table", t))))
+    stale <- setdiff(unique(stale), patch_table)
+    sd <- .sdDropTables(sd, stale, paste0(
+        "which held results for the earlier patches in '", patch_shape,
+        "' or '", patch_table, "'"))
+
     # Patch polygons (convex hulls) as the shapes element `patch_shape`
     polys <- getPatchPolys(xy = xy, patch = patch_vec)
     if (nrow(polys) == 0) {
+        # Remove the patch table and polygons of earlier patches too, so that
+        # none of `sd` describes patches other than the new ones.
+        sd <- .sdDropTables(
+            sd, intersect(patch_table, spatialdataR::tableNames(sd)),
+            "as no patch has three or more cells")
+        if (patch_shape %in% spatialdataR::shapeNames(sd)) {
+            spatialdataR::shape(sd, patch_shape) <- NULL
+        }
         warning("No patch has three or more cells, so no patch polygons ",
                 "or patch table were stored.")
         return(sd)
@@ -676,21 +739,14 @@ getPatches.sd <- function(sd, X, npatches,
     # so the table can be stored below without re-syncing the polygons.
     polys_sf <- .patchPolysToSf(polys)
     polys_sf <- polys_sf[order(as.integer(as.character(polys_sf$patch))), ]
-    # Results tables of earlier patches annotate the polygons replaced below
-    # and no longer match the new patches.
-    tabs <- spatialdataR::tableNames(sd)
-    stale <- tabs[vapply(tabs, function(t) t != patch_table &&
-        patch_shape %in% spatialdataR::region(spatialdataR::table(sd, t)),
-        logical(1))]
-    sd <- .sdDropTables(sd, stale, paste0(
-        "which held results for the earlier patches in '", patch_shape, "'"))
     spatialdataR::shape(sd, patch_shape) <-
         .sdShape(polys_sf, instance_key = "patch")
 
-    # Patch table: one column per patch and no rows, annotating the patch
-    # polygons. getPatches() labels patches "1", "2", ..., so they are sorted
+    # Patch table: no rows and one column per polygon, i.e. per patch with
+    # three or more cells, annotating the patch polygons in the same order.
+    # getPatches() labels patches "1", "2", ..., so they are sorted
     # numerically, as in getPatchDiagnostics().
-    patch_ids <- as.character(sort(as.integer(unique(stats::na.omit(patch_vec)))))
+    patch_ids <- as.character(polys_sf$patch)
     y <- SingleCellExperiment::SingleCellExperiment(
         colData = S4Vectors::DataFrame(row.names = patch_ids)
     )
@@ -725,8 +781,8 @@ getPatches.sd <- function(sd, X, npatches,
         SingleCellExperiment::reducedDim(y, "ss_log") <-
             patchResult$ss_log[patch_ids, , drop = FALSE]
     }
-    # The polygons were just built from these patches (patches with fewer
-    # than three cells have none), so there is nothing to drop from them.
+    # The polygons were just built for exactly these patches, so there is
+    # nothing to drop from them.
     .sdSetTable(sd, patch_table, .sdAnnotate(y, patch_shape, "patch", patch_ids),
                 sync = FALSE)
 }
@@ -762,6 +818,7 @@ getPatches.sd <- function(sd, X, npatches,
 #'   expected by \code{\link{getMoranGlobal.sd}}. Default \code{"residuals"}.
 #' @param patch_table Name of the patch table of \code{sd} created by
 #'   \code{getPatches.sd()}, whose patches (columns) the results table gets.
+#'   Only these patches are analysed; cells of other patches are left out.
 #'   Default \code{"patches"}.
 #' @param de_table Name of the table where results are stored. Default
 #'   \code{"patches_de"}. An existing table of the same name is replaced.
@@ -908,8 +965,6 @@ patchDE.sd <- function(
         stop("`tot` must be supplied when `pearson = TRUE`.")
     }
 
-    patch_sce <- spatialdataR::table(sd, patch_table)
-
     # Keep genes x cells; the shared engine transposes individual patches.
     y <- SummarizedExperiment::assay(sce, assay)
 
@@ -930,11 +985,20 @@ patchDE.sd <- function(
         tot <- SummarizedExperiment::colData(sce)[[tot]]
     }
 
+    .checkTableExists(sd, patch_table, "patch table",
+                      "run getPatches.sd() first or set `patch_table`")
+    patch_sce <- spatialdataR::table(sd, patch_table)
+
+    # Only the patches of the patch table are analysed: those with a polygon,
+    # or the ones kept after subsetting the patch table.
+    patch <- SummarizedExperiment::colData(sce)[[patch_column]]
+    patch[!as.character(patch) %in% colnames(patch_sce)] <- NA
+
     # Run the same engine as patchDE, preserving the assay layout.
     de_res <- .patchDE(
         y,
         df,
-        SummarizedExperiment::colData(sce)[[patch_column]],
+        patch,
         method = method,
         pearson = pearson,
         tot = tot,
@@ -1234,6 +1298,7 @@ patchMetaAnalysis.sd <- function(
 #'   vector specifies an intercept-only model.
 #' @param patch_table Name of the patch table of `sd` created by
 #'   `getPatches.sd()`, whose patches (columns) the results table gets.
+#'   Only these patches are analysed; cells of other patches are left out.
 #'   Default `"patches"`.
 #' @param moran_table Name of the table where results are stored. Default
 #'   `"patches_moran"`. An existing table of the same name is replaced.
@@ -1341,11 +1406,18 @@ getMoranGlobal.sd <- function(sd, assay_name = "residuals",
       stop("predictor_cols is only used when inference_method = 'ols'.")
     }
 
+    .checkTableExists(sd, patch_table, "patch table",
+                      "run getPatches.sd() first or set `patch_table`")
     patch_sce <- spatialdataR::table(sd, patch_table)
+
+    # Only the patches of the patch table are analysed: those with a polygon,
+    # or the ones kept after subsetting the patch table.
+    patch <- SummarizedExperiment::colData(sce)[[patch_column]]
+    patch[!as.character(patch) %in% colnames(patch_sce)] <- NA
 
     res <- getMoranGlobal(residuals = t(assay(sce, assay_name)),
                           xy = .sdCoords(sd, sce),
-                          patch = colData(sce)[[patch_column]],
+                          patch = patch,
                           k = k,
                           inference_method = inference_method,
                           n_permutations = n_permutations,

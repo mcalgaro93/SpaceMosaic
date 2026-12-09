@@ -150,6 +150,24 @@ test_that("coordinates are matched to cells by instance ID, not by position", {
   )
 })
 
+test_that("spe_to_spatialdata declares the instance key of the cell shapes", {
+  # Without one, spatialdataR matches tables to the geometries by row
+  # position whenever it syncs them, e.g. when the table is subset.
+  expect_identical(
+    spatialdataR::instance_key(spatialdataR::shapes(sd)$shape1),
+    "instance_id"
+  )
+  sd_full <- spe_to_spatialdata(spe_full)
+  set.seed(2)
+  keep <- sort(sample(ncol(spe_full), 500))
+  spatialdataR::table(sd_full) <- sd_table(sd_full)[, keep]
+  expect_identical(nrow(spatialdataR::shapes(sd_full)$shape1), 500L)
+  expect_equal(
+    unname(SpaceMosaic:::.sdCoords(sd_full, sd_table(sd_full))),
+    unname(SpatialExperiment::spatialCoords(spe_full)[keep, ])
+  )
+})
+
 test_that("coordinates match the SpatialExperiment on the full dataset", {
   # DuckDB does not preserve row order on larger tables, so cells must be
   # matched to geometries by instance ID rather than by position.
@@ -852,6 +870,96 @@ test_that("rerunning getPatches.sd removes the results tables of the earlier pat
                      "other_patches"))
 })
 
+test_that("rerunning getPatches.sd removes the results computed from the replaced patch table", {
+  set.seed(3)
+  sd_p <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
+                        n_iters = 3, verbose = FALSE)
+  sd_p <- patchDE.sd(sd_p, predictor_cols = "distance_to_fibroblast",
+                     return_residuals = TRUE, verbose = FALSE)
+  sd_p <- getMoranGlobal.sd(sd_p, verbose = FALSE)
+  # A stand-in for a meta-analysis of the DE results.
+  meta <- sd_table(sd_p, "patches_de")
+  S4Vectors::metadata(meta)$SpaceMosaic <- list(
+    patchMetaAnalysis = list(de_table = "patches_de"))
+  sd_p <- SpaceMosaic:::.sdSetTable(sd_p, "meta_elsewhere", meta, sync = FALSE)
+
+  # The same patch table, now annotating new polygons: the results tables
+  # annotate the old polygons, so they are found through the patch table
+  # (DE, Moran) and the DE table (meta-analysis) they were computed from.
+  set.seed(4)
+  expect_message(
+    result <- getPatches.sd(sd_p, X = "distance_to_fibroblast", npatches = 3,
+                            n_iters = 3, patch_shape = "polys2",
+                            verbose = FALSE),
+    "'patches_de', 'patches_moran', 'meta_elsewhere'.*'polys2' or 'patches'"
+  )
+  expect_identical(spatialdataR::tableNames(result), c("table", "patches"))
+  expect_identical(spatialdataR::region(sd_table(result, "patches")), "polys2")
+})
+
+test_that("getPatches.sd stores only patches with a polygon in the patch table", {
+  # Patch "4" has two cells, so it has no polygon.
+  patch <- as.character(c(rep(1:3, length.out = ncol(spe) - 2), 4, 4))
+  local_mocked_bindings(getPatches = function(...) patch)
+  result <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
+                          log_iters = FALSE, patch_diagnostics = FALSE,
+                          verbose = FALSE)
+  polys <- spatialdataR::data(spatialdataR::shapes(result)$patch_polys) |>
+    sf::st_as_sf()
+  patches <- sd_table(result, "patches")
+  expect_identical(colnames(patches), c("1", "2", "3"))
+  expect_identical(as.character(polys$patch), colnames(patches))
+  expect_identical(sd_table(result)$patch, patch)
+
+  # The analyses leave out the cells of patches without a polygon.
+  expect_no_warning(result <- patchDE.sd(
+    result, predictor_cols = "distance_to_fibroblast",
+    return_residuals = TRUE, verbose = FALSE))
+  expect_identical(colnames(sd_table(result, "patches_de")),
+                   c("1", "2", "3"))
+  expect_identical(
+    S4Vectors::metadata(sd_table(result, "patches_de"))$SpaceMosaic$patchDE$patches,
+    c("1", "2", "3"))
+  expect_no_warning(result <- getMoranGlobal.sd(result, verbose = FALSE))
+  expect_identical(colnames(sd_table(result, "patches_moran")),
+                   c("1", "2", "3"))
+})
+
+test_that("getPatches.sd without polygons removes the earlier patches", {
+  set.seed(3)
+  sd_p <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
+                        n_iters = 3, verbose = FALSE)
+  sd_p <- patchDE.sd(sd_p, predictor_cols = "distance_to_fibroblast",
+                     verbose = FALSE)
+  patch <- as.character(rep(1:200, each = 2))
+  local_mocked_bindings(getPatches = function(...) patch)
+  expect_warning(
+    expect_message(
+      expect_message(
+        result <- getPatches.sd(sd_p, X = "distance_to_fibroblast",
+                                npatches = 200, log_iters = FALSE,
+                                patch_diagnostics = FALSE, verbose = FALSE),
+        "'patches_de'"),
+      "'patches', as no patch has three or more cells"),
+    "No patch has three or more cells")
+  expect_identical(spatialdataR::tableNames(result), "table")
+  expect_false("patch_polys" %in% spatialdataR::shapeNames(result))
+  expect_identical(sd_table(result)$patch, patch)
+})
+
+test_that("getPatches.sd does not overwrite the cell table or geometries", {
+  expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
+                             patch_shape = "shape1"),
+               "`patch_shape` must differ from the element the cell table")
+  expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
+                             patch_table = "table"),
+               "`patch_table` \\('table'\\) must differ")
+  expect_error(getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
+                             patch_shape = NA_character_),
+               "`patch_shape` must be a single non-empty")
+  expect_identical(spatialdataR::tableNames(sd), "table")
+})
+
 test_that("results table names are validated", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
   pd <- function(...) patchDE.sd(obj$sd, predictor_cols = "distance_to_fibroblast",
@@ -1026,7 +1134,9 @@ test_that(".sd wrappers give informative errors on invalid input", {
   sd_no_patch_table <- spe_to_spatialdata(with_patch(rep("1", ncol(spe)))$spe)
   expect_error(patchDE.sd(sd_no_patch_table,
                           predictor_cols = "distance_to_fibroblast"),
-               "invalid .i.")
+               "has no patch table 'patches'; run getPatches.sd\\(\\) first")
+  expect_error(getMoranGlobal.sd(sd_no_patch_table, assay_name = "logcounts"),
+               "has no patch table 'patches'; run getPatches.sd\\(\\) first")
   expect_error(patchMetaAnalysis.sd(list(de = list())),
                "must be a SpatialData object")
   expect_error(patchMetaAnalysis.sd(with_patch(rep("1", ncol(spe)))$sd),

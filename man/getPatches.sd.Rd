@@ -152,8 +152,8 @@ assignments per iteration.
 \item \code{shapes(sd)[[patch_shape]]}: one polygon per patch (the convex hull of its cells), with a \code{patch} column
 holding the patch ID, which is also its instance ID. Patches with
 fewer than three cells have no polygon.
-\item \code{tables(sd)[[patch_table]]}: a \code{SingleCellExperiment} with no rows and one column per non-empty
-patch, named by patch ID, that annotates \code{shapes(sd)[[patch_shape]]}
+\item \code{tables(sd)[[patch_table]]}: a \code{SingleCellExperiment} with no rows and one column per patch
+with a polygon, named by patch ID, that annotates \code{shapes(sd)[[patch_shape]]}
 with \code{patch} as instance key. It holds:
 \itemize{
 \item in its \code{colData}, if \code{patch_diagnostics = TRUE}, the columns
@@ -169,9 +169,18 @@ iterations matrix of per-patch sum-of-squares of X;
 \code{getPatchDiagnostics()}.
 }
 }
-Other tables annotating \code{shapes(sd)[[patch_shape]]}, such as the results
-tables of \code{\link[=patchDE.sd]{patchDE.sd()}}, \code{\link[=patchMetaAnalysis.sd]{patchMetaAnalysis.sd()}} and
-\code{\link[=getMoranGlobal.sd]{getMoranGlobal.sd()}} for earlier patches, are removed with a message.
+Results of earlier patches are removed with a message: other tables
+annotating \code{shapes(sd)[[patch_shape]]}, such as the results tables of
+\code{\link[=patchDE.sd]{patchDE.sd()}}, \code{\link[=patchMetaAnalysis.sd]{patchMetaAnalysis.sd()}} and \code{\link[=getMoranGlobal.sd]{getMoranGlobal.sd()}}, the
+results tables computed from an earlier \code{tables(sd)[[patch_table]]},
+whichever polygons it annotated, and the meta-analyses of those DE
+results.
+If no patch has three or more cells, a warning is given, and the
+earlier \code{tables(sd)[[patch_table]]} and \code{shapes(sd)[[patch_shape]]} are
+removed as well, so that only the patch assignments are stored.
+
+\code{patch_table} must differ from \code{table}, and \code{patch_shape} from the
+element that \code{tables(sd)[[table]]} annotates.
 }
 \description{
 Convenience wrapper for the SpaceMosaic patching workflow on a

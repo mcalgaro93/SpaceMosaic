@@ -39,11 +39,6 @@ spe_to_spatialdata <- function(spe,
 
   # ---- Input checks ----
   .require_spatialdataR()
-  for (pkg in c("sf", "duckspatial")) {
-    if (!requireNamespace(pkg, quietly = TRUE)) {
-      stop("Package '", pkg, "' is required. Please install it.")
-    }
-  }
   if (!methods::is(spe, "SpatialExperiment")) {
     stop("`spe` must be a SpatialExperiment object.")
   }
@@ -66,8 +61,10 @@ spe_to_spatialdata <- function(spe,
   }
 
   # .sdShape() avoids spatialdataR's shared DuckDB table (see its comment).
+  # Declaring the instance key makes spatialdataR match tables to the
+  # geometries by instance_id rather than by row position.
   coords_sf <- sf::st_as_sf(coords_df, coords = c("x", "y"), crs = NA)
-  sd_shapes <- .sdShape(coords_sf)
+  sd_shapes <- .sdShape(coords_sf, instance_key = "instance_id")
 
   # ---- Build SpatialData and attach the table ----
   shapes_list <- stats::setNames(list(sd_shapes), shape_name)
