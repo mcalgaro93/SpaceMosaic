@@ -773,7 +773,8 @@ patchDE.sd <- function(
     residual_assay = "residuals",
     table = 1,
     patch_table = "patches",
-    verbose = TRUE
+    verbose = TRUE,
+    BPPARAM = BiocParallel::SerialParam()
 ) {
 
     .require_spatialdataR()
@@ -862,7 +863,8 @@ patchDE.sd <- function(
         tot = tot,
         resid_mse = resid_mse,
         return_residuals = return_residuals,
-        verbose = verbose
+        verbose = verbose,
+        BPPARAM = BPPARAM
     )
 
     # patchDE() wraps its output when residuals are requested

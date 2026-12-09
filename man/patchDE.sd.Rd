@@ -17,7 +17,8 @@ patchDE.sd(
   residual_assay = "residuals",
   table = 1,
   patch_table = "patches",
-  verbose = TRUE
+  verbose = TRUE,
+  BPPARAM = BiocParallel::SerialParam()
 )
 }
 \arguments{
@@ -69,6 +70,9 @@ Default \code{1} (the first table).}
 \code{"patches"}.}
 
 \item{verbose}{Logical; show a progress bar over patches. Default TRUE.}
+
+\item{BPPARAM}{A \link[BiocParallel:BiocParallelParam]{BiocParallel::BiocParallelParam} object controlling
+patch-level parallelization. By default patches are processed serially.}
 }
 \value{
 The input \code{sd}, with results attached:

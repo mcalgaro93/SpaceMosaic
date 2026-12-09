@@ -440,6 +440,30 @@ test_that("patchDE.sd matches patchDE.spe", {
   )
 })
 
+test_that("patchDE.sd gives the same results in parallel", {
+  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
+
+  serial <- patchDE.sd(
+    obj$sd, predictor_cols = "distance_to_fibroblast", resid_mse = TRUE,
+    return_residuals = TRUE, verbose = FALSE,
+    BPPARAM = BiocParallel::SerialParam()
+  )
+  parallel <- patchDE.sd(
+    obj$sd, predictor_cols = "distance_to_fibroblast", resid_mse = TRUE,
+    return_residuals = TRUE, verbose = FALSE,
+    BPPARAM = BiocParallel::SnowParam(workers = 2)
+  )
+
+  patches_serial <- sd_table(serial, "patches")
+  patches_parallel <- sd_table(parallel, "patches")
+  expect_identical(SummarizedExperiment::assays(patches_parallel),
+                   SummarizedExperiment::assays(patches_serial))
+  expect_identical(S4Vectors::metadata(patches_parallel),
+                   S4Vectors::metadata(patches_serial))
+  expect_identical(SummarizedExperiment::assay(sd_table(parallel), "residuals"),
+                   SummarizedExperiment::assay(sd_table(serial), "residuals"))
+})
+
 test_that("patchDE.sd with return_residuals = FALSE leaves the cell table's assays untouched", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
 
