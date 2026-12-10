@@ -5,19 +5,19 @@
 \title{Meta-analyse patch-level differential expression across an embedding}
 \usage{
 patchMetaAnalysis.sd(
-  sd,
+  patchDE_result,
   embedding_name = "Z",
   patch_column = "patch",
   summarize_subgroups = FALSE,
   cellmeta_cols = NULL,
-  table = NULL,
-  de_table = "patches_de",
-  meta_table = "patches_meta"
+  table = 1
 )
 }
 \arguments{
-\item{sd}{A \code{SpatialData} object on which \code{patchDE.sd()} has
-been run.}
+\item{patchDE_result}{The list returned by \code{patchDE.sd()}. Must
+contain a \code{de} element holding the per-predictor differential
+expression results and an \code{sd} element holding the
+\code{SpatialData} object they were computed from.}
 
 \item{embedding_name}{Character string naming the entry of
 \code{reducedDims(tables(sd)[[table]])} used to derive patch attributes. Default
@@ -36,51 +36,37 @@ list. Default FALSE.}
 as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 Default NULL.}
 
-\item{table}{Name or index of the cell table in \code{tables(sd)} to use.
-Default \code{NULL} uses the table \code{patchDE.sd()} was run on, as
-recorded in \code{tables(sd)[[de_table]]}.}
-
-\item{de_table}{Name of the table holding the results of
-\code{patchDE.sd()}. Default \code{"patches_de"}.}
-
-\item{meta_table}{Name of the table where results are stored. Default
-\code{"patches_meta"}. An existing table of the same name is replaced.}
+\item{table}{Name or index of the table in \code{tables(sd)} that
+\code{patchDE.sd()} was run on. Default \code{1} (the first table).}
 }
 \value{
-The input \code{sd}, with \code{tables(sd)[[meta_table]]}: a
-\code{SingleCellExperiment} with the genes (rows) and patches (columns)
-of \code{tables(sd)[[de_table]]}, annotating the same patch polygons. It
-holds:
-\itemize{
-\item for each predictor \code{<p>}, the genes-by-patches assays
-\code{est_<p>}, \code{se_<p>} and \code{pval_<p>}, and
-\code{subgroups_<p>} where the backend produced it, as returned by
-\code{patchMetaAnalysis()};
-\item \code{reducedDim(, "W")}: the patches-by-attributes matrix from
-\code{getPatchAttributes()}. Patches without cells get \code{NA};
-\item \code{metadata()$SpaceMosaic$patchMetaAnalysis}: the cell table,
-DE table, embedding and predictors used;
-\item \code{metadata()$SpaceMosaic$subgroups_summary}: the output of
-\code{summarizeSubgroups()}, if \code{summarize_subgroups = TRUE}.
+A named list:
+\describe{
+\item{\code{meta}}{The meta-analysis results as returned by
+\code{patchMetaAnalysis()}: one element per predictor, each holding
+\code{pvals}, \code{ests} and \code{ses}, and \code{subgroups} where
+the backend produced it.}
+\item{\code{W}}{The patches-by-attributes matrix from
+\code{getPatchAttributes()}, with rows in the same order as the patch
+columns of the differential expression results.}
+\item{\code{subgroups_summary}}{The output of
+\code{summarizeSubgroups()}. Present only when
+\code{summarize_subgroups = TRUE}.}
 }
-Use \code{\link{patchResults}} with \code{type = "patchMetaAnalysis"} to
-extract the results. Rerunning \code{patchDE.sd()} with the same
-\code{de_table} removes this table, which no longer matches it.
 }
 \description{
-Takes the results of \code{patchDE.sd()} from \code{tables(sd)[[de_table]]},
-derives patch-level attributes from a reduced-dimension embedding stored in
-\code{tables(sd)[[table]]}, runs \code{patchMetaAnalysis()} to combine the
-per-patch fits, and stores the results in a new table,
-\code{tables(sd)[[meta_table]]}, with the same genes and patches.
+Takes the output of \code{patchDE.sd()}, derives patch-level attributes
+from a reduced-dimension embedding stored in \code{tables(sd)[[table]]},
+and runs \code{patchMetaAnalysis()} to combine the per-patch fits, as
+\code{\link{patchMetaAnalysis.spe}} does for a \code{SpatialExperiment}.
 }
 \details{
-The per-patch fits are read from the \code{est_<p>}, \code{se_<p>} and
-\code{pval_<p>} assays of \code{tables(sd)[[de_table]]}, restricted to the
-patches \code{patchDE()} fitted, in the order it produced. Patch attributes are
-computed from \code{colData(tables(sd)[[table]])[[patch_column]]}; the
-patches represented there and those fitted by \code{patchDE.sd()} must be
-the same set; their order need not agree.
+Patch attributes are computed from the full embedding and then reordered to
+match the patch columns of the differential expression matrices, so the two
+line up when passed to \code{patchMetaAnalysis()}. The patches represented
+in \code{colData(tables(sd)[[table]])[[patch_column]]} and those in the
+differential expression results must be the same set; their order need not
+agree.
 }
 \examples{
 \dontshow{if (requireNamespace("spatialdataR", quietly = TRUE)) withAutoprint(\{ # examplesIf}
@@ -96,13 +82,11 @@ sd <- getPatches.sd(
   X = "distance_to_fibroblast",
   npatches = 50
 )
-sd <- patchDE.sd(sd,
+de_result <- patchDE.sd(sd,
   predictor_cols = "distance_to_fibroblast"
 )
-sd <- patchMetaAnalysis.sd(sd, embedding_name = "Z")
-meta <- table(sd, "patches_meta")
-assay(meta, "pval_distance_to_fibroblast")[1:5, 1:5]
-head(patchResults(sd, type = "patchMetaAnalysis"))
+meta_result <- patchMetaAnalysis.sd(de_result, embedding_name = "Z")
+head(meta_result$meta$distance_to_fibroblast$pvals)
 \dontshow{\}) # examplesIf}
 }
 \seealso{

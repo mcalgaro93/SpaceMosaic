@@ -40,74 +40,8 @@ with_patch <- function(patch) {
   list(spe = spe_patch, sd = sd_patch)
 }
 
-# Assay `name` of the results table `table`, restricted to the genes and
-# patches of `like` in the same order.
-patch_assay <- function(sd, name, like, table = "patches_de") {
-  SummarizedExperiment::assay(sd_table(sd, table), name)[
-    rownames(like), colnames(like), drop = FALSE]
-}
-
-# Check the results-table assays written by patchDE.sd() against the `de`
-# element returned by patchDE.spe().
-expect_de_assays <- function(sd, de, table = "patches_de") {
-  for (predictor in names(de)) {
-    if (predictor == "resid_mse") next
-    stats <- c(est = "ests", se = "ses", pval = "pvals")
-    for (stat in names(stats)) {
-      like <- de[[predictor]][[stats[[stat]]]]
-      expect_equal(
-        patch_assay(sd, paste0(stat, "_", predictor), like, table), like
-      )
-    }
-  }
-}
-
-# Check the results-table assays and W written by patchMetaAnalysis.sd()
-# against the list returned by patchMetaAnalysis.spe().
-expect_meta_results <- function(sd, expected, table = "patches_meta") {
-  prefixes <- c(ests = "est", ses = "se", pvals = "pval", subgroups = "subgroups")
-  for (predictor in names(expected$meta)) {
-    for (stat in names(expected$meta[[predictor]])) {
-      like <- expected$meta[[predictor]][[stat]]
-      expect_equal(
-        patch_assay(sd, paste0(prefixes[[stat]], "_", predictor), like, table),
-        like
-      )
-    }
-  }
-  W <- SingleCellExperiment::reducedDim(sd_table(sd, table), "W")
-  expect_equal(W[rownames(expected$W), , drop = FALSE], expected$W)
-}
-
 # Permutation p-values are seeded through BiocParallel, not set.seed().
 moran_bp <- function() BiocParallel::SerialParam(RNGseed = 99)
-
-# Check the results-table assays written by getMoranGlobal.sd() against the
-# data frame returned by getMoranGlobal.spe().
-expect_moran_results <- function(sd, expected, table = "patches_moran") {
-  moran <- sd_table(sd, table)
-  idx <- cbind(expected$gene, expected$patch)
-  for (stat in c("observed", "expected", "variance", "p_value", "p_adjusted",
-                "status")) {
-    expect_equal(
-      SummarizedExperiment::assay(moran, stat)[idx],
-      expected[[stat]]
-    )
-  }
-  first <- expected[!duplicated(expected$patch), ]
-  expect_equal(moran[, first$patch]$n_cells, first$n_cells)
-  expect_equal(moran[, first$patch]$effective_k, first$effective_k)
-}
-
-# Every results table annotates the patch polygons with the patch table's
-# columns and instance IDs.
-expect_patch_columns <- function(sd, table, patch_table = "patches") {
-  y <- sd_table(sd, table)
-  patches <- sd_table(sd, patch_table)
-  expect_identical(colnames(y), colnames(patches))
-  expect_identical(spatialdataR::region(y), spatialdataR::region(patches))
-  expect_identical(spatialdataR::instances(y), spatialdataR::instances(patches))
-}
 
 test_that("spe_to_spatialdata keeps the table and coordinates of the SpatialExperiment", {
   sce <- sd_table(sd)
@@ -450,28 +384,14 @@ test_that("patchDE.sd matches patchDE.spe", {
     return_residuals = TRUE, verbose = FALSE
   )
 
-  expect_s4_class(result, "SpatialData")
-  expect_identical(spatialdataR::tableNames(result),
-                   c("table", "patches", "patches_de"))
-  # The patch table itself is left untouched.
-  expect_identical(sd_table(result, "patches"), sd_table(obj$sd, "patches"))
-  de <- sd_table(result, "patches_de")
-  expect_identical(rownames(de), rownames(spe))
-  expect_patch_columns(result, "patches_de")
-  expect_identical(
-    SummarizedExperiment::assayNames(de),
-    paste0(c("est_", "se_", "pval_"), "distance_to_fibroblast")
-  )
-  expect_de_assays(result, expected$de)
-  de_info <- S4Vectors::metadata(de)$SpaceMosaic$patchDE
-  expect_identical(de_info$table, "table")
-  expect_identical(de_info$patch_table, "patches")
-  expect_identical(de_info$predictors, "distance_to_fibroblast")
-  expect_identical(
-    de_info$patches, colnames(expected$de$distance_to_fibroblast$ests)
-  )
+  expect_identical(names(result), c("de", "sd"))
+  expect_equal(result$de, expected$de)
+  expect_s4_class(result$sd, "SpatialData")
+  # No results tables are added; the patch table is left untouched.
+  expect_identical(spatialdataR::tableNames(result$sd), c("table", "patches"))
+  expect_identical(sd_table(result$sd, "patches"), sd_table(obj$sd, "patches"))
   expect_equal(
-    SummarizedExperiment::assay(sd_table(result), "residuals"),
+    SummarizedExperiment::assay(sd_table(result$sd), "residuals"),
     SummarizedExperiment::assay(expected$spe, "residuals")
   )
 })
@@ -493,12 +413,11 @@ test_that("patchDE.sd gives the same results for dense and sparse assays", {
     return_residuals = TRUE, verbose = FALSE
   )
 
-  expect_equal(SummarizedExperiment::assays(sd_table(dense, "patches_de")),
-               SummarizedExperiment::assays(sd_table(sparse, "patches_de")))
-  residuals <- SummarizedExperiment::assay(sd_table(dense), "residuals")
+  expect_equal(dense$de, sparse$de)
+  residuals <- SummarizedExperiment::assay(sd_table(dense$sd), "residuals")
   expect_identical(dimnames(residuals), dimnames(sce))
   expect_equal(residuals,
-               SummarizedExperiment::assay(sd_table(sparse), "residuals"))
+               SummarizedExperiment::assay(sd_table(sparse$sd), "residuals"))
 })
 
 test_that("patchDE.sd gives the same results in parallel", {
@@ -515,17 +434,12 @@ test_that("patchDE.sd gives the same results in parallel", {
     BPPARAM = BiocParallel::SnowParam(workers = 2)
   )
 
-  patches_serial <- sd_table(serial, "patches_de")
-  patches_parallel <- sd_table(parallel, "patches_de")
-  expect_identical(SummarizedExperiment::assays(patches_parallel),
-                   SummarizedExperiment::assays(patches_serial))
-  expect_identical(S4Vectors::metadata(patches_parallel),
-                   S4Vectors::metadata(patches_serial))
-  expect_identical(SummarizedExperiment::assay(sd_table(parallel), "residuals"),
-                   SummarizedExperiment::assay(sd_table(serial), "residuals"))
+  expect_identical(parallel$de, serial$de)
+  expect_identical(SummarizedExperiment::assay(sd_table(parallel$sd), "residuals"),
+                   SummarizedExperiment::assay(sd_table(serial$sd), "residuals"))
 })
 
-test_that("patchDE.sd with return_residuals = FALSE leaves the cell table's assays untouched", {
+test_that("patchDE.sd with return_residuals = FALSE returns sd unchanged", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
 
   # method defaults to "hasty".
@@ -536,11 +450,8 @@ test_that("patchDE.sd with return_residuals = FALSE leaves the cell table's assa
     obj$sd, predictor_cols = "distance_to_fibroblast", verbose = FALSE
   )
 
-  expect_de_assays(result, expected$de)
-  expect_identical(
-    SummarizedExperiment::assayNames(sd_table(result)),
-    SummarizedExperiment::assayNames(obj$spe)
-  )
+  expect_equal(result$de, expected$de)
+  expect_identical(result$sd, obj$sd)
 })
 
 test_that("patchDE.sd with pearson = TRUE matches patchDE.spe", {
@@ -555,25 +466,7 @@ test_that("patchDE.sd with pearson = TRUE matches patchDE.spe", {
     pearson = TRUE, tot = "total", verbose = FALSE
   )
 
-  expect_de_assays(result, expected$de)
-})
-
-test_that("patchDE.sd fills patches without a fit with NA", {
-  obj <- with_patch(as.character(rep(1:3, length.out = ncol(spe))))
-  sce <- sd_table(obj$sd)
-  sce$patch[sce$patch == "3"] <- NA
-  spatialdataR::table(obj$sd, "table") <- sce
-
-  result <- patchDE.sd(
-    obj$sd, predictor_cols = "distance_to_fibroblast", verbose = FALSE
-  )
-  ests <- SummarizedExperiment::assay(
-    sd_table(result, "patches_de"), "est_distance_to_fibroblast"
-  )
-
-  expect_identical(colnames(ests), c("1", "2", "3"))
-  expect_true(all(is.na(ests[, "3"])))
-  expect_false(anyNA(ests[, c("1", "2")]))
+  expect_equal(result$de, expected$de)
 })
 
 test_that("patchMetaAnalysis.sd matches patchMetaAnalysis.spe", {
@@ -583,23 +476,16 @@ test_that("patchMetaAnalysis.sd matches patchMetaAnalysis.spe", {
     obj$spe, predictor_cols = "distance_to_fibroblast", method = "limma",
     verbose = FALSE
   )
-  sd_de <- patchDE.sd(
+  de_sd <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
     verbose = FALSE
   )
 
   expected <- patchMetaAnalysis.spe(de_spe, embedding_name = "Z")
-  result <- patchMetaAnalysis.sd(sd_de, embedding_name = "Z")
+  result <- patchMetaAnalysis.sd(de_sd, embedding_name = "Z")
 
-  expect_meta_results(result, expected)
-  expect_patch_columns(result, "patches_meta")
-  expect_identical(rownames(sd_table(result, "patches_meta")),
-                   rownames(sd_table(result, "patches_de")))
-  meta <- S4Vectors::metadata(sd_table(result, "patches_meta"))$SpaceMosaic
-  expect_null(meta$subgroups_summary)
-  expect_identical(meta$patchMetaAnalysis$de_table, "patches_de")
-  expect_identical(meta$patchMetaAnalysis$table, "table")
-  expect_identical(meta$patchMetaAnalysis$embedding_name, "Z")
+  expect_identical(names(result), c("meta", "W"))
+  expect_equal(result, expected)
 })
 
 test_that("patchMetaAnalysis.sd with summarize_subgroups = TRUE matches patchMetaAnalysis.spe", {
@@ -609,7 +495,7 @@ test_that("patchMetaAnalysis.sd with summarize_subgroups = TRUE matches patchMet
     obj$spe, predictor_cols = "distance_to_fibroblast", method = "limma",
     verbose = FALSE
   )
-  sd_de <- patchDE.sd(
+  de_sd <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
     verbose = FALSE
   )
@@ -619,15 +505,12 @@ test_that("patchMetaAnalysis.sd with summarize_subgroups = TRUE matches patchMet
     cellmeta_cols = "distance_to_fibroblast"
   )
   result <- patchMetaAnalysis.sd(
-    sd_de, embedding_name = "Z", summarize_subgroups = TRUE,
+    de_sd, embedding_name = "Z", summarize_subgroups = TRUE,
     cellmeta_cols = "distance_to_fibroblast"
   )
 
-  expect_meta_results(result, expected)
-  expect_equal(
-    S4Vectors::metadata(sd_table(result, "patches_meta"))$SpaceMosaic$subgroups_summary,
-    expected$subgroups_summary
-  )
+  expect_identical(names(result), c("meta", "W", "subgroups_summary"))
+  expect_equal(result, expected)
 })
 
 test_that("patchMetaAnalysis.sd works after patchDE.sd with resid_mse = TRUE", {
@@ -636,18 +519,16 @@ test_that("patchMetaAnalysis.sd works after patchDE.sd with resid_mse = TRUE", {
   de_spe <- patchDE.spe(
     obj$spe, predictor_cols = "distance_to_fibroblast", verbose = FALSE
   )
-  sd_de <- patchDE.sd(
+  de_sd <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", resid_mse = TRUE,
     verbose = FALSE
   )
-  expect_true(
-    "resid_mse" %in% SummarizedExperiment::assayNames(sd_table(sd_de, "patches_de"))
-  )
+  expect_true("resid_mse" %in% names(de_sd$de))
 
   expected <- patchMetaAnalysis.spe(de_spe, embedding_name = "Z")
-  result <- patchMetaAnalysis.sd(sd_de, embedding_name = "Z")
+  result <- patchMetaAnalysis.sd(de_sd, embedding_name = "Z")
 
-  expect_meta_results(result, expected)
+  expect_equal(result, expected)
 })
 
 test_that("getMoranGlobal.sd matches getMoranGlobal.spe", {
@@ -657,25 +538,18 @@ test_that("getMoranGlobal.sd matches getMoranGlobal.spe", {
     obj$spe, predictor_cols = "distance_to_fibroblast", method = "limma",
     return_residuals = TRUE, verbose = FALSE
   )
-  sd_de <- patchDE.sd(
+  de_sd <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
     return_residuals = TRUE, verbose = FALSE
   )
 
   expected <- getMoranGlobal.spe(de_spe$spe, k = 5, n_permutations = 19,
                                  verbose = FALSE, BPPARAM = moran_bp())
-  result <- getMoranGlobal.sd(sd_de, k = 5, n_permutations = 19,
+  result <- getMoranGlobal.sd(de_sd$sd, k = 5, n_permutations = 19,
                               verbose = FALSE, BPPARAM = moran_bp())
 
-  expect_moran_results(result, expected)
-  expect_patch_columns(result, "patches_moran")
-  # The DE results are left untouched.
-  expect_identical(sd_table(result, "patches_de"), sd_table(sd_de, "patches_de"))
-  moran_info <- S4Vectors::metadata(sd_table(result, "patches_moran"))$SpaceMosaic$getMoranGlobal
-  expect_identical(moran_info$patch_table, "patches")
-  expect_identical(moran_info$assay_name, "residuals")
-  expect_identical(moran_info$k, 5)
-  expect_identical(moran_info$alternative, "greater")
+  expect_s3_class(result, "data.frame")
+  expect_equal(result, expected)
 })
 
 test_that("getMoranGlobal.sd with OLS inference matches getMoranGlobal.spe", {
@@ -685,7 +559,7 @@ test_that("getMoranGlobal.sd with OLS inference matches getMoranGlobal.spe", {
     obj$spe, predictor_cols = "distance_to_fibroblast", method = "limma",
     return_residuals = TRUE, verbose = FALSE
   )
-  sd_de <- patchDE.sd(
+  de_sd <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
     return_residuals = TRUE, verbose = FALSE
   )
@@ -693,17 +567,14 @@ test_that("getMoranGlobal.sd with OLS inference matches getMoranGlobal.spe", {
   expected <- getMoranGlobal.spe(de_spe$spe, k = 5, inference_method = "ols",
                                  predictor_cols = "distance_to_fibroblast",
                                  verbose = FALSE)
-  result <- getMoranGlobal.sd(sd_de, k = 5, inference_method = "ols",
+  result <- getMoranGlobal.sd(de_sd$sd, k = 5, inference_method = "ols",
                               predictor_cols = "distance_to_fibroblast",
                               verbose = FALSE)
 
-  expect_moran_results(result, expected)
-  moran_info <- S4Vectors::metadata(sd_table(result, "patches_moran"))$SpaceMosaic$getMoranGlobal
-  expect_identical(moran_info$inference_method, "ols")
-  expect_identical(moran_info$predictor_cols, "distance_to_fibroblast")
-  expect_error(getMoranGlobal.sd(sd_de, inference_method = "ols"),
+  expect_equal(result, expected)
+  expect_error(getMoranGlobal.sd(de_sd$sd, inference_method = "ols"),
                "predictor_cols must be")
-  expect_error(getMoranGlobal.sd(sd_de, predictor_cols = "distance_to_fibroblast"),
+  expect_error(getMoranGlobal.sd(de_sd$sd, predictor_cols = "distance_to_fibroblast"),
                "only used when inference_method")
 })
 
@@ -717,7 +588,7 @@ test_that("getMoranGlobal.sd on a gene-subsetted table matches getMoranGlobal.sp
   sd_gene_sub <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
     return_residuals = TRUE, verbose = FALSE
-  )
+  )$sd
   spatialdataR::table(sd_gene_sub, "table") <- sd_table(sd_gene_sub)[1:10, ]
 
   expected <- getMoranGlobal.spe(de_spe$spe[1:10, ], k = 5, n_permutations = 19,
@@ -725,10 +596,8 @@ test_that("getMoranGlobal.sd on a gene-subsetted table matches getMoranGlobal.sp
   result <- getMoranGlobal.sd(sd_gene_sub, k = 5, n_permutations = 19,
                               verbose = FALSE, BPPARAM = moran_bp())
 
-  # The Moran table has a row per tested gene only.
-  expect_moran_results(result, expected)
-  expect_identical(rownames(sd_table(result, "patches_moran")), rownames(spe)[1:10])
-  expect_identical(nrow(sd_table(result, "patches_de")), nrow(spe))
+  expect_equal(result, expected)
+  expect_setequal(result$gene, rownames(spe)[1:10])
 })
 
 test_that("getMoranGlobal.sd works when patchDE.sd has not been run", {
@@ -746,155 +615,35 @@ test_that("getMoranGlobal.sd works when patchDE.sd has not been run", {
   result <- getMoranGlobal.sd(obj$sd, k = 5, n_permutations = 19,
                               verbose = FALSE, BPPARAM = moran_bp())
 
-  expect_identical(rownames(sd_table(result, "patches_moran")), rownames(spe))
-  expect_identical(nrow(sd_table(result, "patches")), 0L)
-  expect_moran_results(result, expected)
+  expect_equal(result, expected)
 })
 
-test_that("rerunning patchDE.sd replaces its table and drops the meta-analysis computed from it", {
-  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
-
-  set.seed(1)
-  sd_all <- patchDE.sd(
-    obj$sd, predictor_cols = "distance_to_fibroblast", resid_mse = TRUE,
-    return_residuals = TRUE, verbose = FALSE
-  ) |>
-    patchMetaAnalysis.sd(embedding_name = "Z", summarize_subgroups = TRUE,
-                         cellmeta_cols = "distance_to_fibroblast") |>
-    getMoranGlobal.sd(k = 5, n_permutations = 19,
-                      verbose = FALSE, BPPARAM = moran_bp())
-  expect_identical(spatialdataR::tableNames(sd_all),
-                   c("table", "patches", "patches_de", "patches_meta",
-                     "patches_moran"))
-
-  expect_message(
-    result <- patchDE.sd(sd_all, predictor_cols = "total", verbose = FALSE),
-    "Removing table\\(s\\) 'patches_meta'"
-  )
-
-  expect_identical(spatialdataR::tableNames(result),
-                   c("table", "patches", "patches_de", "patches_moran"))
-  expect_identical(
-    SummarizedExperiment::assayNames(sd_table(result, "patches_de")),
-    paste0(c("est_", "se_", "pval_"), "total")
-  )
-  # The patch table and the Moran results are left untouched.
-  expect_identical(sd_table(result, "patches"), sd_table(sd_all, "patches"))
-  expect_identical(sd_table(result, "patches_moran"),
-                   sd_table(sd_all, "patches_moran"))
-})
-
-test_that("custom table names keep several analyses side by side", {
-  obj <- with_patch(as.character(rep(1:3, length.out = ncol(spe))))
-
-  de_dist <- patchDE.spe(
-    obj$spe, predictor_cols = "distance_to_fibroblast", verbose = FALSE
-  )
-  de_total <- patchDE.spe(obj$spe, predictor_cols = "total", verbose = FALSE)
-
-  result <- patchDE.sd(
-    obj$sd, predictor_cols = "distance_to_fibroblast", de_table = "de_dist",
-    return_residuals = TRUE, verbose = FALSE
-  ) |>
-    patchDE.sd(predictor_cols = "total", de_table = "de_total",
-               verbose = FALSE) |>
-    patchMetaAnalysis.sd(embedding_name = "Z", de_table = "de_dist",
-                         meta_table = "meta_dist") |>
-    getMoranGlobal.sd(k = 5, moran_table = "moran_dist", verbose = FALSE)
-
-  expect_identical(spatialdataR::tableNames(result),
-                   c("table", "patches", "de_dist", "de_total", "meta_dist",
-                     "moran_dist"))
-  expect_de_assays(result, de_dist$de, table = "de_dist")
-  expect_de_assays(result, de_total$de, table = "de_total")
-  expect_meta_results(
-    result, patchMetaAnalysis.spe(de_dist, embedding_name = "Z"),
-    table = "meta_dist"
-  )
-  for (t in c("de_dist", "de_total", "meta_dist", "moran_dist")) {
-    expect_patch_columns(result, t)
-  }
-  expect_identical(
-    S4Vectors::metadata(sd_table(result, "meta_dist"))$SpaceMosaic$patchMetaAnalysis$de_table,
-    "de_dist"
-  )
-
-  # Rerunning one DE drops only the meta-analysis computed from it.
-  expect_message(
-    rerun <- patchDE.sd(result, predictor_cols = "total", de_table = "de_dist",
-                        verbose = FALSE),
-    "'meta_dist'"
-  )
-  expect_identical(spatialdataR::tableNames(rerun),
-                   c("table", "patches", "de_dist", "de_total", "moran_dist"))
-  expect_silent(patchDE.sd(result, predictor_cols = "total",
-                           de_table = "de_total", verbose = FALSE))
-
-  # Renamed tables are found through the arguments.
-  renamed <- result
-  spatialdataR::tableNames(renamed)[spatialdataR::tableNames(renamed) == "de_dist"] <-
-    "de_model1"
-  expect_meta_results(
-    patchMetaAnalysis.sd(renamed, embedding_name = "Z", de_table = "de_model1"),
-    patchMetaAnalysis.spe(de_dist, embedding_name = "Z")
-  )
-})
-
-test_that("rerunning getPatches.sd removes the results tables of the earlier patches", {
+test_that("rerunning getPatches.sd removes other tables annotating the replaced polygons", {
   set.seed(3)
   sd_p <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
                         n_iters = 3, verbose = FALSE)
-  sd_p <- patchDE.sd(sd_p, predictor_cols = "distance_to_fibroblast",
-                     verbose = FALSE)
-  sd_p <- patchDE.sd(sd_p, predictor_cols = "total", de_table = "de_total",
-                     verbose = FALSE)
+  # A user table annotating the patch polygons.
+  sd_p <- SpaceMosaic:::.sdSetTable(sd_p, "on_polys",
+                                    sd_table(sd_p, "patches"), sync = FALSE)
   expect_identical(spatialdataR::tableNames(sd_p),
-                   c("table", "patches", "patches_de", "de_total"))
+                   c("table", "patches", "on_polys"))
 
   set.seed(4)
   expect_message(
     result <- getPatches.sd(sd_p, X = "distance_to_fibroblast", npatches = 3,
                             n_iters = 3, verbose = FALSE),
-    "'patches_de', 'de_total'"
+    "'on_polys'"
   )
   expect_identical(spatialdataR::tableNames(result), c("table", "patches"))
 
-  # Results tables of other patch polygons are kept.
+  # Tables annotating other patch polygons are kept.
   set.seed(4)
   other <- getPatches.sd(sd_p, X = "distance_to_fibroblast", npatches = 3,
                          n_iters = 3, patch_shape = "other_polys",
                          patch_table = "other_patches",
                          patch_column = "other_patch", verbose = FALSE)
   expect_identical(spatialdataR::tableNames(other),
-                   c("table", "patches", "patches_de", "de_total",
-                     "other_patches"))
-})
-
-test_that("rerunning getPatches.sd removes the results computed from the replaced patch table", {
-  set.seed(3)
-  sd_p <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
-                        n_iters = 3, verbose = FALSE)
-  sd_p <- patchDE.sd(sd_p, predictor_cols = "distance_to_fibroblast",
-                     return_residuals = TRUE, verbose = FALSE)
-  sd_p <- getMoranGlobal.sd(sd_p, verbose = FALSE)
-  # A stand-in for a meta-analysis of the DE results.
-  meta <- sd_table(sd_p, "patches_de")
-  S4Vectors::metadata(meta)$SpaceMosaic <- list(
-    patchMetaAnalysis = list(de_table = "patches_de"))
-  sd_p <- SpaceMosaic:::.sdSetTable(sd_p, "meta_elsewhere", meta, sync = FALSE)
-
-  # The same patch table, now annotating new polygons: the results tables
-  # annotate the old polygons, so they are found through the patch table
-  # (DE, Moran) and the DE table (meta-analysis) they were computed from.
-  set.seed(4)
-  expect_message(
-    result <- getPatches.sd(sd_p, X = "distance_to_fibroblast", npatches = 3,
-                            n_iters = 3, patch_shape = "polys2",
-                            verbose = FALSE),
-    "'patches_de', 'patches_moran', 'meta_elsewhere'.*'polys2' or 'patches'"
-  )
-  expect_identical(spatialdataR::tableNames(result), c("table", "patches"))
-  expect_identical(spatialdataR::region(sd_table(result, "patches")), "polys2")
+                   c("table", "patches", "on_polys", "other_patches"))
 })
 
 test_that("getPatches.sd stores only patches with a polygon in the patch table", {
@@ -910,36 +659,19 @@ test_that("getPatches.sd stores only patches with a polygon in the patch table",
   expect_identical(colnames(patches), c("1", "2", "3"))
   expect_identical(as.character(polys$patch), colnames(patches))
   expect_identical(sd_table(result)$patch, patch)
-
-  # The analyses leave out the cells of patches without a polygon.
-  expect_no_warning(result <- patchDE.sd(
-    result, predictor_cols = "distance_to_fibroblast",
-    return_residuals = TRUE, verbose = FALSE))
-  expect_identical(colnames(sd_table(result, "patches_de")),
-                   c("1", "2", "3"))
-  expect_identical(
-    S4Vectors::metadata(sd_table(result, "patches_de"))$SpaceMosaic$patchDE$patches,
-    c("1", "2", "3"))
-  expect_no_warning(result <- getMoranGlobal.sd(result, verbose = FALSE))
-  expect_identical(colnames(sd_table(result, "patches_moran")),
-                   c("1", "2", "3"))
 })
 
 test_that("getPatches.sd without polygons removes the earlier patches", {
   set.seed(3)
   sd_p <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 4,
                         n_iters = 3, verbose = FALSE)
-  sd_p <- patchDE.sd(sd_p, predictor_cols = "distance_to_fibroblast",
-                     verbose = FALSE)
   patch <- as.character(rep(1:200, each = 2))
   local_mocked_bindings(getPatches = function(...) patch)
   expect_warning(
     expect_message(
-      expect_message(
-        result <- getPatches.sd(sd_p, X = "distance_to_fibroblast",
-                                npatches = 200, log_iters = FALSE,
-                                patch_diagnostics = FALSE, verbose = FALSE),
-        "'patches_de'"),
+      result <- getPatches.sd(sd_p, X = "distance_to_fibroblast",
+                              npatches = 200, log_iters = FALSE,
+                              patch_diagnostics = FALSE, verbose = FALSE),
       "'patches', as no patch has three or more cells"),
     "No patch has three or more cells")
   expect_identical(spatialdataR::tableNames(result), "table")
@@ -958,114 +690,6 @@ test_that("getPatches.sd does not overwrite the cell table or geometries", {
                              patch_shape = NA_character_),
                "`patch_shape` must be a single non-empty")
   expect_identical(spatialdataR::tableNames(sd), "table")
-})
-
-test_that("results table names are validated", {
-  obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
-  pd <- function(...) patchDE.sd(obj$sd, predictor_cols = "distance_to_fibroblast",
-                                 verbose = FALSE, ...)
-  expect_error(pd(de_table = "patches"), "must differ from the tables")
-  expect_error(pd(de_table = "table"), "must differ from the tables")
-  expect_error(pd(de_table = ""), "single non-empty character string")
-  expect_error(pd(de_table = c("a", "b")), "single non-empty character string")
-
-  sd_de <- pd()
-  expect_error(patchMetaAnalysis.sd(sd_de, meta_table = "patches_de"),
-               "must differ from the tables")
-  expect_error(patchMetaAnalysis.sd(sd_de, de_table = "nope"),
-               "no DE results table 'nope'")
-  expect_error(patchMetaAnalysis.sd(sd_de, de_table = "patches"),
-               "holds no patchDE.sd\\(\\) results")
-  expect_error(getMoranGlobal.sd(sd_de, assay_name = "logcounts",
-                                 moran_table = "patches"),
-               "must differ from the tables")
-
-  # A renamed cell table is reported, with a hint to set `table`.
-  renamed <- sd_de
-  spatialdataR::tableNames(renamed)[1] <- "cells"
-  expect_error(patchMetaAnalysis.sd(renamed, embedding_name = "Z"),
-               "no cell table 'table'.*set `table`")
-  expect_s4_class(
-    patchMetaAnalysis.sd(renamed, embedding_name = "Z", table = "cells"),
-    "SpatialData"
-  )
-})
-
-test_that("patchResults returns the results tables in long and matrix format", {
-  obj <- with_patch(as.character(rep(1:3, length.out = ncol(spe))))
-  sce <- sd_table(obj$sd)
-  sce$patch[sce$patch == "3"] <- NA
-  spatialdataR::table(obj$sd, "table") <- sce
-
-  preds <- c("distance_to_fibroblast", "total")
-  result <- patchDE.sd(obj$sd, predictor_cols = preds, resid_mse = TRUE,
-                       return_residuals = TRUE, verbose = FALSE) |>
-    patchMetaAnalysis.sd(embedding_name = "Z") |>
-    getMoranGlobal.sd(k = 5, verbose = FALSE)
-  de <- sd_table(result, "patches_de")
-
-  # Long format: one row per gene, fitted patch and predictor.
-  long <- patchResults(result)
-  expect_identical(names(long),
-                   c("gene", "patch", "predictor", "est", "se", "pval",
-                     "resid_mse"))
-  expect_identical(nrow(long), nrow(de) * 2L * length(preds))
-  expect_false("3" %in% long$patch)
-  for (p in preds) {
-    for (st in c("est", "se", "pval")) {
-      sub <- long[long$predictor == p, ]
-      m <- SummarizedExperiment::assay(de, paste0(st, "_", p))
-      expect_equal(sub[[st]], m[cbind(sub$gene, sub$patch)])
-    }
-  }
-  # resid_mse does not depend on the predictor.
-  expect_equal(long$resid_mse[long$predictor == preds[1]],
-               long$resid_mse[long$predictor == preds[2]])
-
-  sub <- patchResults(result, predictor = "total", stat = "pval")
-  expect_identical(names(sub), c("gene", "patch", "predictor", "pval"))
-  expect_true(all(sub$predictor == "total"))
-
-  # Matrix format: the assay itself.
-  expect_identical(
-    patchResults(result, predictor = "total", stat = "est", format = "matrix"),
-    as.matrix(SummarizedExperiment::assay(de, "est_total"))
-  )
-  expect_identical(
-    patchResults(result, stat = "resid_mse", format = "matrix"),
-    as.matrix(SummarizedExperiment::assay(de, "resid_mse"))
-  )
-
-  meta <- patchResults(result, type = "patchMetaAnalysis")
-  expect_true(all(c("est", "se", "pval", "subgroups") %in% names(meta)))
-  expect_identical(
-    patchResults(result, type = "patchMetaAnalysis", predictor = preds[1],
-                 stat = "se", format = "matrix"),
-    as.matrix(SummarizedExperiment::assay(sd_table(result, "patches_meta"),
-                                          paste0("se_", preds[1])))
-  )
-
-  moran <- patchResults(result, type = "getMoranGlobal")
-  expect_identical(names(moran),
-                   c("gene", "patch", "observed", "expected", "variance",
-                     "p_value", "p_adjusted", "status"))
-  expect_identical(
-    patchResults(result, type = "getMoranGlobal", stat = "status",
-                 format = "matrix"),
-    SummarizedExperiment::assay(sd_table(result, "patches_moran"), "status")
-  )
-
-  expect_error(patchResults(spe), "must be a SpatialData object")
-  expect_error(patchResults(obj$sd), "no results table 'patches_de'")
-  expect_error(patchResults(result, result_table = "patches_meta"),
-               "holds no patchDE.sd\\(\\) results")
-  expect_error(patchResults(result, stat = "nope"), "Unknown `stat`")
-  expect_error(patchResults(result, predictor = "nope"), "Unknown `predictor`")
-  expect_error(patchResults(result, type = "getMoranGlobal", predictor = "total"),
-               "`predictor` is not used")
-  expect_error(patchResults(result, format = "matrix"), "needs a single `stat`")
-  expect_error(patchResults(result, stat = "est", format = "matrix"),
-               "needs a single predictor")
 })
 
 test_that("the `table` argument selects which table is used and modified", {
@@ -1096,21 +720,17 @@ test_that("the `table` argument selects which table is used and modified", {
   expect_identical(sd_table(by_index, "table2")$patch, expected$patch)
   expect_null(sd_table(by_name, "table")$patch)
 
-  # patchDE.sd records the table, and patchMetaAnalysis.sd reuses it.
-  sd_de <- patchDE.sd(
+  # patchDE.sd and patchMetaAnalysis.sd use the selected table.
+  de_sd <- patchDE.sd(
     by_name, predictor_cols = "distance_to_fibroblast", table = "table2",
     verbose = FALSE
   )
   de_spe <- patchDE.spe(
     expected, predictor_cols = "distance_to_fibroblast", verbose = FALSE
   )
-  expect_identical(
-    S4Vectors::metadata(sd_table(sd_de, "patches_de"))$SpaceMosaic$patchDE$table,
-    "table2"
-  )
-  expect_de_assays(sd_de, de_spe$de)
-  expect_meta_results(
-    patchMetaAnalysis.sd(sd_de, embedding_name = "Z"),
+  expect_equal(de_sd$de, de_spe$de)
+  expect_equal(
+    patchMetaAnalysis.sd(de_sd, embedding_name = "Z", table = "table2"),
     patchMetaAnalysis.spe(de_spe, embedding_name = "Z")
   )
 })
@@ -1131,16 +751,14 @@ test_that(".sd wrappers give informative errors on invalid input", {
   expect_error(patchDE.sd(sd, predictor_cols = "distance_to_fibroblast",
                           patch_column = "nope"),
                "not found in colData")
-  sd_no_patch_table <- spe_to_spatialdata(with_patch(rep("1", ncol(spe)))$spe)
-  expect_error(patchDE.sd(sd_no_patch_table,
-                          predictor_cols = "distance_to_fibroblast"),
-               "has no patch table 'patches'; run getPatches.sd\\(\\) first")
-  expect_error(getMoranGlobal.sd(sd_no_patch_table, assay_name = "logcounts"),
-               "has no patch table 'patches'; run getPatches.sd\\(\\) first")
   expect_error(patchMetaAnalysis.sd(list(de = list())),
-               "must be a SpatialData object")
+               "must be a list with `de` and `sd` elements")
   expect_error(patchMetaAnalysis.sd(with_patch(rep("1", ncol(spe)))$sd),
-               "run patchDE.sd\\(\\) first")
+               "must be a list with `de` and `sd` elements")
+  expect_error(patchMetaAnalysis.sd(list(de = list(), sd = spe)),
+               "must be a SpatialData object")
+  expect_error(patchMetaAnalysis.sd(list(de = list(), sd = sd)),
+               "must be a named list")
   expect_error(getMoranGlobal.sd(sd), "not found in assay names")
 })
 
@@ -1154,7 +772,7 @@ test_that("getMoranLocal.sd matches getMoranLocal.spe", {
   sd_de <- patchDE.sd(
     obj$sd, predictor_cols = "distance_to_fibroblast", method = "limma",
     return_residuals = TRUE, verbose = FALSE
-  )
+  )$sd
   # Keep the cell-level output small.
   spatialdataR::table(sd_de, "table") <- sd_table(sd_de)[1:3, ]
 
@@ -1269,6 +887,7 @@ test_that(".sd wrappers detect geometries dropped by spatialdataR", {
 
   expect_error(SpaceMosaic:::.sdCoords(broken, sd_table(broken)),
                "does not declare an instance key")
-  expect_error(patchDE.sd(broken, predictor_cols = "x"),
+  expect_error(patchDE.sd(broken, predictor_cols = "x",
+                          return_residuals = TRUE),
                "does not declare an instance key")
 })

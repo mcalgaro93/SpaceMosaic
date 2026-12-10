@@ -16,8 +16,6 @@ patchDE.sd(
   return_residuals = FALSE,
   residual_assay = "residuals",
   table = 1,
-  patch_table = "patches",
-  de_table = "patches_de",
   verbose = TRUE,
   BPPARAM = BiocParallel::SerialParam()
 )
@@ -66,48 +64,29 @@ expected by \code{\link{getMoranGlobal.sd}}. Default \code{"residuals"}.}
 \item{table}{Name or index of the table in \code{tables(sd)} to use.
 Default \code{1} (the first table).}
 
-\item{patch_table}{Name of the patch table of \code{sd} created by
-\code{getPatches.sd()}, whose patches (columns) the results table gets.
-Only these patches are analysed; cells of other patches are left out.
-Default \code{"patches"}.}
-
-\item{de_table}{Name of the table where results are stored. Default
-\code{"patches_de"}. An existing table of the same name is replaced.}
-
 \item{verbose}{Logical; show a progress bar over patches. Default TRUE.}
 
 \item{BPPARAM}{A \link[BiocParallel:BiocParallelParam]{BiocParallel::BiocParallelParam} object controlling
 patch-level parallelization. By default patches are processed serially.}
 }
 \value{
-The input \code{sd}, with results attached:
-\itemize{
-\item \code{tables(sd)[[de_table]]}: a \code{SingleCellExperiment}
-with one row per gene and the columns (patches) of
-\code{tables(sd)[[patch_table]]}, annotating the same patch
-polygons. For each predictor \code{<p>} of \code{patchDE()} (one per
-entry of \code{predictor_cols}, or per model-matrix column for
-factors) it has the genes-by-patches assays \code{est_<p>},
-\code{se_<p>} and \code{pval_<p>}, in that order, plus
-\code{resid_mse} when \code{resid_mse = TRUE}. Patches without a
-fit, such as those whose cells were all set to \code{NA}, get
-\code{NA}. \code{metadata()$SpaceMosaic$patchDE} records the cell
-and patch tables used, the predictors, and the fitted patches in the
-order \code{patchDE()} produced, for \code{patchMetaAnalysis.sd()}.
-Use \code{\link{patchResults}} to extract the results.
-\item Meta-analysis tables computed from an earlier
-\code{tables(sd)[[de_table]]} by \code{patchMetaAnalysis.sd()} no
-longer match it and are removed with a message.
-\item \code{assay(tables(sd)[[table]], residual_assay)}: if
-\code{return_residuals = TRUE}, the residual matrix from
-\code{patchDE()} (genes by cells).
+A named list:
+\describe{
+\item{\code{de}}{The differential-expression results exactly as returned
+by \code{patchDE()}: one element per entry of \code{predictor_cols},
+each holding the \code{pvals}, \code{ests} and \code{ses} matrices
+(genes by patches), plus anything else the backend produced, such as
+residual mean squared errors when \code{resid_mse = TRUE}.}
+\item{\code{sd}}{The input \code{SpatialData} object. When
+\code{return_residuals = TRUE}, \code{tables(sd)[[table]]} includes a
+new \code{residual_assay} assay (genes by cells) holding the residual
+matrix from \code{patchDE()}; otherwise it is returned unchanged.}
 }
 }
 \description{
 Runs \code{patchDE()} on the expression data and patch assignments stored
-in \code{tables(sd)[[table]]} and stores the results in a new table,
-\code{tables(sd)[[de_table]]}, with one row per gene and one column per
-patch of the patch table created by \code{getPatches.sd()}.
+in \code{tables(sd)[[table]]}, as \code{\link{patchDE.spe}} does for a
+\code{SpatialExperiment}.
 }
 \details{
 The expression matrix from \code{assay(tables(sd)[[table]], assay)} stays
@@ -117,11 +96,9 @@ controls patch-level parallelization. Predictor variables are taken from
 \code{colData(tables(sd)[[table]])}, and patch assignments from
 \code{colData(tables(sd)[[table]])[[patch_column]]}.
 
-Differential expression is run on every non-missing patch. Results are
-matched to the columns of the patch table by patch ID; fitted patches that
-are not columns of the patch table are dropped with a warning. Use
-different \code{de_table} names to keep the results of several models side
-by side.
+Differential expression is run on every non-missing patch, and the patch
+columns of the returned matrices follow the order \code{patchDE()}
+produced.
 
 \code{patchDE()} returns one residual matrix per fit, not one per
 predictor, so cells with a missing patch assignment (and therefore no fit)
@@ -139,13 +116,11 @@ sd <- getPatches.sd(
   X = "distance_to_fibroblast",
   npatches = 50
 )
-sd <- patchDE.sd(sd,
+de_result <- patchDE.sd(sd,
   predictor_cols = "distance_to_fibroblast"
 )
-de <- table(sd, "patches_de")
-assayNames(de)
-assay(de, "pval_distance_to_fibroblast")[1:5, 1:5]
-head(patchResults(sd))
+names(de_result)
+head(de_result$de$distance_to_fibroblast$pvals)
 \dontshow{\}) # examplesIf}
 }
 \seealso{

@@ -169,12 +169,8 @@ iterations matrix of per-patch sum-of-squares of X;
 \code{getPatchDiagnostics()}.
 }
 }
-Results of earlier patches are removed with a message: other tables
-annotating \code{shapes(sd)[[patch_shape]]}, such as the results tables of
-\code{\link[=patchDE.sd]{patchDE.sd()}}, \code{\link[=patchMetaAnalysis.sd]{patchMetaAnalysis.sd()}} and \code{\link[=getMoranGlobal.sd]{getMoranGlobal.sd()}}, the
-results tables computed from an earlier \code{tables(sd)[[patch_table]]},
-whichever polygons it annotated, and the meta-analyses of those DE
-results.
+Other tables annotating \code{shapes(sd)[[patch_shape]]} describe earlier
+patches and are removed with a message.
 If no patch has three or more cells, a warning is given, and the
 earlier \code{tables(sd)[[patch_table]]} and \code{shapes(sd)[[patch_shape]]} are
 removed as well, so that only the patch assignments are stored.
