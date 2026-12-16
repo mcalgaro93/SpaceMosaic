@@ -148,7 +148,8 @@ patch assignments, ordered to match \code{colnames(tables(sd)[[table]])}. \code{
 denotes an unassigned cell.
 \item \code{reducedDim(tables(sd)[[table]], paste0(patch_column, "_iterations"))}:
 if \code{log_iters = TRUE}, a cells x iterations character matrix of patch
-assignments per iteration.
+assignments per iteration. With \code{log_iters = FALSE}, any such matrix
+from an earlier run is removed.
 \item \code{shapes(sd)[[patch_shape]]}: one polygon per patch (the convex hull of its cells), with a \code{patch} column
 holding the patch ID, which is also its instance ID. Patches with
 fewer than three cells have no polygon.

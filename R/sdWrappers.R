@@ -444,7 +444,8 @@ addSubset.sd <- function(sd, value, table, shape) {
 #'       denotes an unassigned cell.
 #'     \item `reducedDim(tables(sd)[[table]], paste0(patch_column, "_iterations"))`:
 #'       if `log_iters = TRUE`, a cells x iterations character matrix of patch
-#'       assignments per iteration.
+#'       assignments per iteration. With `log_iters = FALSE`, any such matrix
+#'       from an earlier run is removed.
 #'     \item `shapes(sd)[[patch_shape]]`: one polygon per patch (the convex hull of its cells), with a `patch` column
 #'       holding the patch ID, which is also its instance ID. Patches with
 #'       fewer than three cells have no polygon.
@@ -604,6 +605,9 @@ getPatches.sd <- function(sd, X, npatches,
             sce, paste0(patch_column, "_iterations")) <- patchResult$membership_log
     } else {
         patch_vec <- patchResult
+        # Iterations logged by an earlier run describe other patches.
+        SingleCellExperiment::reducedDim(
+            sce, paste0(patch_column, "_iterations")) <- NULL
     }
 
     SummarizedExperiment::colData(sce)[[patch_column]] <- patch_vec

@@ -372,6 +372,25 @@ test_that("getPatches.sd stores only polygons and patch IDs when log_iters/patch
   expect_null(S4Vectors::metadata(patches)$SpaceMosaic)
 })
 
+test_that("rerunning getPatches.sd with log_iters = FALSE removes the earlier iterations", {
+  set.seed(123)
+  logged <- getPatches.sd(
+    sd, X = "distance_to_fibroblast", npatches = 4, n_iters = 3, verbose = FALSE
+  )
+  expect_true("patch_iterations" %in%
+                SingleCellExperiment::reducedDimNames(sd_table(logged)))
+
+  set.seed(456)
+  result <- getPatches.sd(
+    logged, X = "distance_to_fibroblast", npatches = 3, n_iters = 3,
+    log_iters = FALSE, verbose = FALSE
+  )
+  expect_identical(SingleCellExperiment::reducedDimNames(sd_table(result)),
+                   SingleCellExperiment::reducedDimNames(sd_table(sd)))
+  expect_false("ss_log" %in%
+                 SingleCellExperiment::reducedDimNames(sd_table(result, "patches")))
+})
+
 test_that("patchDE.sd matches patchDE.spe", {
   obj <- with_patch(rep(c("1", "2"), length.out = ncol(spe)))
 
