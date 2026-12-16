@@ -1058,6 +1058,9 @@ patchMetaAnalysis.sd <- function(
         de_res,
         W
     )
+    # getPatchAttributes() sorts the patches, while the meta-analysis keeps
+    # the patch order of the DE results: return W in the latter order.
+    W <- W[colnames(de_res_meta[[1]]$ests), , drop = FALSE]
 
     out <- list(
         meta = de_res_meta,

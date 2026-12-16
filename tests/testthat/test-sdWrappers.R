@@ -514,6 +514,24 @@ test_that("patchMetaAnalysis.sd with summarize_subgroups = TRUE matches patchMet
   expect_equal(result, expected)
 })
 
+test_that("patchMetaAnalysis.sd returns W in the patch order of the meta-analysis", {
+  # Patches appear in an order that differs from the sorted one, as strings
+  # ("1", "10", "2", "3") or numbers.
+  obj <- with_patch(rep(c("3", "10", "1", "2"), length.out = ncol(spe)))
+
+  de_spe <- patchDE.spe(
+    obj$spe, predictor_cols = "distance_to_fibroblast", verbose = FALSE
+  )
+  de_sd <- patchDE.sd(
+    obj$sd, predictor_cols = "distance_to_fibroblast", verbose = FALSE
+  )
+  result <- patchMetaAnalysis.sd(de_sd, embedding_name = "Z")
+
+  expect_identical(colnames(result$meta[[1]]$ests), c("3", "10", "1", "2"))
+  expect_identical(rownames(result$W), colnames(result$meta[[1]]$ests))
+  expect_equal(result, patchMetaAnalysis.spe(de_spe, embedding_name = "Z"))
+})
+
 test_that("patchMetaAnalysis.sd works after patchDE.sd with resid_mse = TRUE", {
   obj <- with_patch(as.character(rep(1:3, length.out = ncol(spe))))
 
