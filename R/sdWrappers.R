@@ -897,11 +897,17 @@ patchDE.sd <- function(
 #' from a reduced-dimension embedding stored in \code{tables(sd)[[table]]},
 #' and runs \code{patchMetaAnalysis()} to combine the per-patch fits, as
 #' \code{\link{patchMetaAnalysis.spe}} does for a \code{SpatialExperiment}.
+#' Here \code{sd} and \code{table} are the elements of \code{patchDE_result}:
+#' the patch assignments and embedding are always read from the table
+#' \code{patchDE.sd()} was run on.
 #'
 #' @param patchDE_result The list returned by \code{patchDE.sd()}. Must
 #'   contain a \code{de} element holding the per-predictor differential
-#'   expression results and an \code{sd} element holding the
-#'   \code{SpatialData} object they were computed from.
+#'   expression results, an \code{sd} element holding the
+#'   \code{SpatialData} object they were computed from, and a \code{table}
+#'   element naming the table of \code{sd} they were computed from. If that
+#'   table is renamed in \code{patchDE_result$sd}, update
+#'   \code{patchDE_result$table} as well.
 #' @param embedding_name Character string naming the entry of
 #'   \code{reducedDims(tables(sd)[[table]])} used to derive patch attributes. Default
 #'   \code{"Z"}.
@@ -912,10 +918,6 @@ patchDE.sd <- function(
 #'   \code{colData(tables(sd)[[table]])} columns passed to \code{summarizeSubgroups()}
 #'   as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 #'   Default NULL.
-#' @param table Name or index of the table in \code{tables(sd)} that
-#'   \code{patchDE.sd()} was run on. Default \code{NULL} uses the table
-#'   recorded in \code{patchDE_result$table}; set it only if that table has
-#'   been renamed since.
 #' @inheritParams patchMetaAnalysis.spe
 #'
 #' @return A named list:
@@ -972,8 +974,7 @@ patchMetaAnalysis.sd <- function(
     embedding_name = "Z",
     patch_column = "patch",
     summarize_subgroups = FALSE,
-    cellmeta_cols = NULL,
-    table = NULL
+    cellmeta_cols = NULL
 ) {
 
     if (!is.list(patchDE_result) ||
@@ -987,11 +988,13 @@ patchMetaAnalysis.sd <- function(
     .require_spatialdataR()
     sd <- patchDE_result$sd
     .check_sd(sd)
-    # The table patchDE.sd() was run on, unless set explicitly.
-    if (is.null(table)) table <- patchDE_result$table
+    # Always the table patchDE.sd() was run on, so that the patch
+    # assignments and embedding match the DE results.
+    table <- patchDE_result$table
     if (!(is.numeric(table) || table %in% spatialdataR::tableNames(sd))) {
-        stop("`sd` has no table '", table, "', which patchDE.sd() was run ",
-             "on; set `table` if it was renamed.")
+        stop("`patchDE_result$sd` has no table '", table, "', which ",
+             "patchDE.sd() was run on; if it was renamed, update ",
+             "`patchDE_result$table` too.")
     }
     sce <- spatialdataR::table(sd, table)
     de_res <- patchDE_result$de

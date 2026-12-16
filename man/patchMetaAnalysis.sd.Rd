@@ -9,15 +9,17 @@ patchMetaAnalysis.sd(
   embedding_name = "Z",
   patch_column = "patch",
   summarize_subgroups = FALSE,
-  cellmeta_cols = NULL,
-  table = NULL
+  cellmeta_cols = NULL
 )
 }
 \arguments{
 \item{patchDE_result}{The list returned by \code{patchDE.sd()}. Must
 contain a \code{de} element holding the per-predictor differential
-expression results and an \code{sd} element holding the
-\code{SpatialData} object they were computed from.}
+expression results, an \code{sd} element holding the
+\code{SpatialData} object they were computed from, and a \code{table}
+element naming the table of \code{sd} they were computed from. If that
+table is renamed in \code{patchDE_result$sd}, update
+\code{patchDE_result$table} as well.}
 
 \item{embedding_name}{Character string naming the entry of
 \code{reducedDims(tables(sd)[[table]])} used to derive patch attributes. Default
@@ -35,11 +37,6 @@ list. Default FALSE.}
 \code{colData(tables(sd)[[table]])} columns passed to \code{summarizeSubgroups()}
 as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 Default NULL.}
-
-\item{table}{Name or index of the table in \code{tables(sd)} that
-\code{patchDE.sd()} was run on. Default \code{NULL} uses the table
-recorded in \code{patchDE_result$table}; set it only if that table has
-been renamed since.}
 }
 \value{
 A named list:
@@ -61,6 +58,9 @@ Takes the output of \code{patchDE.sd()}, derives patch-level attributes
 from a reduced-dimension embedding stored in \code{tables(sd)[[table]]},
 and runs \code{patchMetaAnalysis()} to combine the per-patch fits, as
 \code{\link{patchMetaAnalysis.spe}} does for a \code{SpatialExperiment}.
+Here \code{sd} and \code{table} are the elements of \code{patchDE_result}:
+the patch assignments and embedding are always read from the table
+\code{patchDE.sd()} was run on.
 }
 \details{
 Patch attributes are computed from the full embedding and then reordered to

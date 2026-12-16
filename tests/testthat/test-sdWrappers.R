@@ -736,13 +736,14 @@ test_that("the `table` argument selects which table is used and modified", {
   expect_equal(patchMetaAnalysis.sd(de_sd, embedding_name = "Z"),
                expected_meta)
 
-  # A renamed table must be given explicitly.
+  # Renaming the table in `sd` requires updating `table` too.
   renamed <- de_sd
   spatialdataR::tableNames(renamed$sd)[2] <- "cancer"
   expect_error(patchMetaAnalysis.sd(renamed, embedding_name = "Z"),
-               "no table 'table2'.*set `table`")
+               "no table 'table2'.*update `patchDE_result\\$table`")
+  renamed$table <- "cancer"
   expect_equal(
-    patchMetaAnalysis.sd(renamed, embedding_name = "Z", table = "cancer"),
+    patchMetaAnalysis.sd(renamed, embedding_name = "Z"),
     expected_meta
   )
 })
