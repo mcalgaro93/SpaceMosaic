@@ -51,6 +51,9 @@ spe_to_spatialdata <- function(spe,
   sce <- methods::as(spe, "SingleCellExperiment")
 
   # ---- Coordinates -> duckspatial points ----
+  if (!is.matrix(coords) || ncol(coords) != 2L) {
+    stop("`spatialCoords(spe)` must have exactly two columns.")
+  }
   coords_df <- as.data.frame(coords)
   colnames(coords_df) <- c("x", "y")
   # Explicit instance IDs: the shapes are stored in DuckDB, which does not
