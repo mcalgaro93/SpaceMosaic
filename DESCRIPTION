@@ -46,6 +46,7 @@ Suggests:
     BiocStyle,
     circlize,
     ComplexHeatmap,
+    DBI,
     ggplot2,
     ggrepel,
     HDF5Array,
@@ -54,7 +55,9 @@ Suggests:
     mclust,
     patchwork,
     rmarkdown,
+    sf,
     shiny,
+    spatialdataR,
     spdep,
     testthat (>= 3.0.0),
     tidyr,
@@ -62,7 +65,8 @@ Suggests:
     uwot,
     viridis,
     dplyr,
+    duckspatial,
     tibble
 VignetteBuilder: knitr
-Config/roxygen2/version: 8.0.0
 Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.2

@@ -127,6 +127,24 @@ test_that("patchMetaAnalysis.spe matches getPatchAttributes/patchMetaAnalysis on
   expect_equal(result$W, W)
 })
 
+test_that("patchMetaAnalysis.spe returns W in the patch order of the meta-analysis", {
+  # Patches appear in an order that differs from the sorted one, as strings
+  # ("1", "10", "2", "3") or numbers.
+  patch <- rep(c("3", "10", "1", "2"), length.out = ncol(spe))
+  spe_patch <- spe
+  SummarizedExperiment::colData(spe_patch)$patch <- patch
+
+  de_result <- patchDE.spe(
+    spe_patch, predictor_cols = "distance_to_fibroblast", verbose = FALSE
+  )
+  result <- patchMetaAnalysis.spe(de_result, embedding_name = "Z")
+
+  expect_identical(colnames(result$meta[[1]]$ests), c("3", "10", "1", "2"))
+  expect_identical(rownames(result$W), colnames(result$meta[[1]]$ests))
+  W <- getPatchAttributes(SingleCellExperiment::reducedDim(spe_patch, "Z"), patch)
+  expect_equal(result$W, W[rownames(result$W), , drop = FALSE])
+})
+
 test_that("getMoranGlobal.spe matches getMoranGlobal on the matrix workflow", {
   patch <- rep(c("1", "2"), length.out = ncol(spe))
   spe_patch <- spe

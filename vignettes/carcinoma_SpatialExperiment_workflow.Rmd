@@ -66,7 +66,16 @@ The original Seurat object was converted to a `SpatialExperiment` object, and da
 spe <- readRDS(system.file("extdata", "cosmx_carcinoma.rds", package = "SpaceMosaic"))
 ```
 
-We study the exposure of Cancer Cells near Fibroblasts.
+We study the exposure of Cancer Cells near Fibroblasts. The predictor $X$ is
+the log-transformed distance from each cell to its nearest fibroblast. The
+spatial coordinates of this dataset are in pixels (the median distance between
+neighboring cells is about 57 units, roughly 7 µm), so distances are in pixels
+too. The colData already contains this variable as `distance_to_fibroblast`;
+we recompute it here to show how such a predictor is built.
+
+Cells near the border of the imaged fields of view may have their nearest
+fibroblast just outside the image, so their distance is overestimated. Keep
+this edge effect in mind when interpreting patches at the tissue border.
 
 ```{r define-x-and-subset}
 # Example: distance to the nearest cell of a selected explanatory population.
@@ -226,7 +235,7 @@ ggplot(as.data.frame(spatialCoords(spe)), aes(XY_1, XY_2)) +
     title = "Distance to nearest Fibroblast",
     x = "x",
     y = "y",
-    color = "log1p(distance)"
+    color = "log1p(distance, px)"
   )
 ```
 
@@ -240,17 +249,20 @@ assignment are dropped automatically.
 
 For raw counts, `pearson = TRUE` computes Pearson residuals separately within
 each patch and requires `tot` to name a column in `colData(spe)` holding
-per-cell total counts. Alternatively, transform or normalize expression
-before calling `patchDE.spe()` and include relevant technical covariates in
+per-cell total counts. Here we instead use the `logcounts` assay, which is
+already normalized for library size (log1p of counts per 10,000), so `tot` is
+not needed. Adding `log(total)` as a covariate in `predictor_cols` gives nearly
+the same results in this dataset, so library size does not confound the
+distance effect. In other datasets, include relevant technical covariates in
 `predictor_cols`.
 
 ```{r patch-de}
 de_result <- patchDE.spe(
   spe = spe_use,
+  assay = "logcounts",
   predictor_cols = 'distance',
   method = "limma",
   pearson = FALSE,
-  tot = 'total',
   return_residuals = TRUE
 )
 ```
@@ -269,7 +281,7 @@ summarize effects within subgroups of patches, optionally annotated with
 meta_result <- patchMetaAnalysis.spe(
   patchDE_result = de_result,
   summarize_subgroups = TRUE,
-  cellmeta_cols = c("celltype", "distance")
+  cellmeta_cols = "distance"
 )
 ```
 
@@ -282,19 +294,51 @@ fraction of patches with an absolute posterior Z-score above 2. Effect sizes,
 posterior p-values, subgroup membership, and biological relevance should also
 be considered; very small p-values alone are not sufficient.
 
+The posterior Z-scores are not independent across patches: the meta-analysis
+borrows strongly from patches with similar $W$, so posterior estimates vary much
+less across patches than the per-patch estimates. A gene with $|Z| > 2$ in most
+patches therefore has a strong shared effect; it has not necessarily been seen
+independently in most patches. The summary also reports the same fraction for
+the per-patch fits from `patchDE.spe()` (`raw_recurrent`), which is close to the
+5% expected under no effect for most genes, and the mean posterior effect
+(`mean_effect`, change in log expression per unit of log1p distance).
+
+Segmentation errors in imaging-based data can assign transcripts from a
+neighboring cell to the response cell. Cancer cells next to fibroblasts can then
+appear to express fibroblast genes (e.g. *VIM*, *SPARC*, *COL1A1*), which
+produces a spurious negative association with distance. We flag genes that are
+much more expressed in fibroblasts than in cancer cells (`fib_lfc`, difference
+in mean logcounts) and exclude them from the top genes.
+
 ```{r result-summary}
-z_score <- meta_result$meta$distance$ests/ meta_result$meta$distance$ses
+z_score <- meta_result$meta$distance$ests / meta_result$meta$distance$ses
+z_raw <- de_result$de$distance$ests / de_result$de$distance$ses
+z_raw <- z_raw[rownames(z_score), colnames(z_score), drop = FALSE]
+
+# CHANGE the reference population and threshold for other designs.
+fib_lfc <- rowMeans(logcounts(spe)[, spe$celltype == "Fibroblast"]) -
+  rowMeans(logcounts(spe)[, spe$celltype == "Cancer.cells"])
+max_fib_lfc <- 1
 
 gene_summary <- data.frame(
   gene = rownames(z_score),
   recurrent = rowMeans(abs(z_score) > 2, na.rm = TRUE),
   positive = rowMeans(z_score > 2, na.rm = TRUE),
-  negative = rowMeans(z_score < -2, na.rm = TRUE)
+  negative = rowMeans(z_score < -2, na.rm = TRUE),
+  raw_recurrent = rowMeans(abs(z_raw) > 2, na.rm = TRUE),
+  mean_effect = rowMeans(meta_result$meta$distance$ests, na.rm = TRUE),
+  fib_lfc = fib_lfc[rownames(z_score)]
 )
+gene_summary$possible_spillover <- gene_summary$fib_lfc > max_fib_lfc
 gene_summary <- gene_summary[
   order(gene_summary$recurrent, decreasing = TRUE),
 ]
-top_genes <- head(gene_summary$gene, 50)
+
+# Top-ranked genes flagged as possible fibroblast spillover
+head(gene_summary[gene_summary$possible_spillover, ], 10)
+
+top_genes <- head(gene_summary$gene[!gene_summary$possible_spillover], 50)
+head(gene_summary[gene_summary$gene %in% top_genes, ], 20)
 
 heatmap(
   z_score[top_genes, , drop = FALSE],
@@ -322,20 +366,27 @@ head(moran_test[order(moran_test$observed, decreasing = TRUE),])
 Finally, project representative effects back onto the tissue. Confirm that
 their direction agrees with the predictor and is not driven by an unmodeled
 sample, anatomical compartment, low-quality region, or segmentation artifact.
+Showing the per-patch Z-scores next to the posterior ones shows how much of
+the map comes from each patch's own data and how much from borrowing across
+patches.
 
-```{r spatial-validation}
+```{r spatial-validation, fig.width = 10, fig.height = 5}
 poly_df <- metadata(spe_use)$SpaceMosaic$patch_polys
 gene <- top_genes[1]
-poly_gene <- poly_df
-poly_gene$z_score <- z_score[gene, ][as.character(poly_gene$patch)]
+patch_ids <- as.character(poly_df$patch)
+poly_gene <- rbind(
+  transform(poly_df, z = z_raw[gene, patch_ids], fit = "Per-patch fit"),
+  transform(poly_df, z = z_score[gene, patch_ids], fit = "Posterior (meta-analysis)")
+)
 
-ggplot(poly_gene, aes(x, y, group = patch, fill = z_score)) +
+ggplot(poly_gene, aes(x, y, group = patch, fill = z)) +
   geom_polygon(color = "grey30", linewidth = 0.2) +
+  facet_wrap(~fit) +
   scale_fill_gradient2(
     low = "blue", mid = "white", high = "red", midpoint = 0
   ) +
   coord_fixed() +
   theme_minimal() +
-  labs(title = gene, fill = "Posterior Z")
+  labs(title = gene, fill = "Z-score")
 
 ```

@@ -1,0 +1,454 @@
+---
+title: "Case Study: Human basal-cell carcinoma with SpatialData"
+author: "Pere Moles"
+date: "`r Sys.Date()`"
+output:
+  BiocStyle::html_document:
+    toc: true
+    toc_float: true
+vignette: >
+  %\VignetteIndexEntry{Human basal-cell carcinoma study with SpatialData}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 6
+)
+library(SpaceMosaic)
+library(SpatialExperiment)
+library(spatialdataR)
+library(sf)
+library(ggplot2)
+library(viridis)
+```
+
+# Overview
+
+The workflow is:
+
+1. define the response-cell subset and design variable(s) ($X$);
+2. encode the cellular microenvironment ($Z$);
+3. identify and quality-control spatially contiguous patches;
+4. estimate within-patch expression associations;
+5. borrow information among patches with similar contexts ($W$); and
+6. interpret recurrent or context-specific effects in space.
+
+This vignette repeats the analysis of the `SpatialExperiment` case study, but
+on a `SpatialData` object. A `SpatialData` object keeps the cell geometries
+and the expression data in separate elements:
+
+- shapes: cell geometries (here, one point per cell) in
+  `shapes(sd)[[shape]]`, from which spatial coordinates are taken;
+- tables: a `SingleCellExperiment` in `tables(sd)[[table]]` that annotates a
+  shapes element and holds
+  - expression: assay **genes x cells**;
+  - $X$: column or columns in colData **cells x predictors**;
+  - $Z$: an embedding stored in reducedDims **cells x neighborhood features**;
+- $W$: patch-level attributes derived from $Z$ by `patchMetaAnalysis.sd()`
+  (**patches x patch features**), returned in its output list.
+
+The `.sd`-suffixed functions used below (`embedCellNeighborhoods.sd()`,
+`getPatches.sd()`, `patchDE.sd()`, `patchMetaAnalysis.sd()`) are `SpatialData`
+wrappers: they read $X$, $Z$, expression,
+and patch assignments from the table selected with the `table` argument, and
+spatial coordinates from the shapes element that table annotates.
+`embedCellNeighborhoods.sd()` and `getPatches.sd()` attach their results back
+onto `sd` and return it. `getPatches.sd()` stores the patch polygons as a new
+shapes element, `patch_polys`, and creates a patch table, `patches`, that
+annotates them with one column per patch. `patchDE.sd()`,
+`patchMetaAnalysis.sd()` and `getMoranGlobal.sd()` return their results as
+their `.spe` counterparts do: `patchDE.sd()` returns a list with the DE
+results (`de`), `sd`, which gets a `"residuals"` assay in the cell table when
+`return_residuals = TRUE`, and the name of the table used (`table`);
+`patchMetaAnalysis.sd()` takes that list and
+returns the meta-analysis results (`meta`), $W$ and, optionally, the subgroup
+summary; and `getMoranGlobal.sd()` returns a data frame.
+
+# Data and analysis question
+
+Single-cell spatial transcriptomics (6k-plex CosMx SMI) dataset of human
+basal-cell carcinoma from https://zenodo.org/records/14330691 was preprocessed
+before the analysis. The original Seurat object was converted to a
+`SpatialExperiment` object, and data was filtered for Patient A and FOVs 39 to
+41. This consists of a nodular-ulcerated BCC sample.
+
+`spe_to_spatialdata()` converts it to a `SpatialData` object: the spatial
+coordinates become the points of the shapes element `shape1`, and everything
+else (assays, colData, reducedDims) becomes the table `table` annotating it.
+This function only exists so that this vignette can document the use of
+`SpatialData` objects in SpaceMosaic with the same data used to document the
+use of `SpatialExperiment` objects. It is not meant to be a complete
+conversion between these two classes of objects (images, for instance, are not
+converted); users interested in such a conversion should refer to the authors
+of the `spatialdataR` and `SpatialExperiment` packages.
+
+```{r load-data}
+spe <- readRDS(system.file("extdata", "cosmx_carcinoma.rds", package = "SpaceMosaic"))
+sd <- spe_to_spatialdata(spe)
+sd
+```
+
+The helper below returns the coordinates of the cells of a table, in the order of its columns,
+using the `cell_id` column that `spe_to_spatialdata()` stores in the shapes.
+
+```{r cell-coords}
+cellCoords <- function(sd, shape, sce) {
+  cells <- st_as_sf(data(shapes(sd)[[shape]]))
+  xy <- st_coordinates(cells)[match(colnames(sce), cells$cell_id), ]
+  rownames(xy) <- colnames(sce)
+  xy
+}
+```
+
+We study the exposure of Cancer Cells near Fibroblasts. The predictor $X$ is
+the log-transformed distance from each cell to its nearest fibroblast. The
+spatial coordinates of this dataset are in pixels (the median distance between
+neighboring cells is about 57 units, roughly 7 µm), so distances are in pixels
+too. The colData already contains this variable as `distance_to_fibroblast`;
+we recompute it here to show how such a predictor is built.
+
+Cells near the border of the imaged fields of view may have their nearest
+fibroblast just outside the image, so their distance is overestimated. Keep
+this edge effect in mind when interpreting patches at the tissue border.
+
+```{r define-x}
+# Example: distance to the nearest cell of a selected explanatory population.
+sce <- table(sd)
+xy <- cellCoords(sd, "shape1", sce)
+
+distance_to_explanatory <- FNN::get.knnx(
+  data = xy[sce$celltype == "Fibroblast", ],
+  query = xy,
+  k = 1
+)$nn.dist[, 1]
+
+sce$distance <- log1p(distance_to_explanatory)
+table(sd) <- sce
+```
+
+# Cellular-neighborhood embedding ($Z$)
+
+`embedCellNeighborhoods()` averages a cell-level embedding over spatial
+neighbor networks at multiple scales. Compute $Z$ on all cells before taking
+the response-cell subset, so the representation retains the surrounding
+tissue context. Supply `tissue` when the object contains multiple samples,
+slides, or fields of view; this prevents neighborhoods from crossing tissue
+boundaries.
+
+```{r cellular-neighborhoods}
+sd <- embedCellNeighborhoods.sd(
+  sd = sd,
+  embedding = 'PCA',
+  ks = c(5, 50),
+  tissue = 'sample_id'
+)
+
+head(reducedDim(table(sd), "Z")[, 1:5], 3)
+```
+
+# Response-cell subset
+
+Patches are built on the response cells only. Replacing `table` with a subset
+of its cells would make `spatialdataR` drop the geometries of the remaining
+cells from `shape1`, so we instead add the cancer cells as a separate
+shapes/table pair with `addSubset.sd()`: it takes the subset table, copies the
+geometries of its cells into a new shapes element, `cancer_shape`, and stores
+the table as `cancer_cells`, carrying over $X$ and $Z$ computed above. The
+shapes element and the table must have different names.
+
+```{r define-subset}
+cancer <- table(sd)[, table(sd)$celltype == "Cancer.cells"]
+sd <- addSubset.sd(sd, cancer, table = "cancer_cells", shape = "cancer_shape")
+sd
+```
+
+From here on, every wrapper is called with `table = "cancer_cells"`.
+
+# Patch identification and quality control
+
+`getPatches()` favors spatially compact, contiguous regions that retain
+within-patch variation in $X$ while remaining coherent in $Z$.
+
+```{r identify-patches}
+set.seed(123)
+
+X = 'distance'
+sd <- getPatches.sd(
+  sd,
+  X = X,
+  Z = 'Z',
+  npatches = 100,       # CHANGE for tissue area and response-cell abundance
+  alpha = 0.5,          # weight of the Z-coherence penalty
+  beta = 1,   # weight of within-patch X diversity
+  hunger_weight = 0.5, # balances patch size and X variation
+  max_elongation = 4,
+  mahal_radius = 3,
+  n_candidates = 20,
+  n_iters = 5,
+  log_iters = TRUE,
+  table = "cancer_cells"
+)
+
+sce_use <- table(sd, "cancer_cells")
+
+plotPatchIterations(
+  xy = cellCoords(sd, "cancer_shape", sce_use),
+  result = list(membership_log = reducedDim(sce_use, "patch_iterations")),
+  iters = 1:5,
+  ask = FALSE
+)
+```
+
+
+`getPatches.sd()` also added the table `patches`, with one column per patch,
+which annotates the patch polygons in the shapes element `patch_polys`. Its
+colData holds patch diagnostics that report assignment
+coverage and summarize patch size, within-patch variation in `X`, spatial
+connectivity, and final membership stability. These are general checks; RNA
+content, distance to an explanatory population, tissue region, and sample
+identity can reveal additional experiment-specific failure modes.
+
+```{r patch-diagnostics}
+
+patches <- table(sd, "patches")
+patch_diagnostics <- as.data.frame(colData(patches))
+patch_diagnostics$patch <- colnames(patches)
+
+# CHANGE to the X column that should be inspected when X is multivariable.
+x_sd_column <- if (length(X) == 1L) "x_sd" else paste0("x_sd_", X[1])
+patch_diagnostics$selected_x_sd <- patch_diagnostics[[x_sd_column]]
+patch_diagnostics$connectivity <- factor(
+  ifelse(
+    patch_diagnostics$strict_component_fraction == 1,
+    "Connected",
+    "Fragmented"
+  ),
+  levels = c("Connected", "Fragmented")
+)
+
+# CHANGE after inspecting the diagnostic distributions and predictor scale.
+min_cells <- 30
+min_x_sd <- 0.1
+min_stability <- 0.9
+
+ggplot(patch_diagnostics, aes(n_cells, selected_x_sd)) +
+  geom_point(aes(fill = membership_stability, shape = connectivity), size = 3) +
+  geom_vline(xintercept = min_cells, linetype = "dashed", color = "red") +
+  geom_hline(yintercept = min_x_sd, linetype = "dashed", color = "red") +
+  scale_fill_viridis_c(limits = c(0, 1), na.value = "grey70") +
+  scale_shape_manual(values = c(Connected = 21, Fragmented = 24)) +
+  theme_minimal() +
+  labs(
+    title = "Core patch diagnostics",
+    x = "Cells per patch",
+    y = "Within-patch standard deviation of X",
+    fill = "Membership stability",
+    shape = "Connectivity"
+  )
+
+keep <- with(
+  patch_diagnostics,
+  patch[
+    n_cells >= min_cells &
+      is.finite(selected_x_sd) & selected_x_sd >= min_x_sd &
+      !is.na(membership_stability) &
+      membership_stability >= min_stability &
+      strict_component_fraction == 1
+  ]
+)
+
+sce_use$patch[!sce_use$patch %in% keep] <- NA
+table(sd, "cancer_cells") <- sce_use
+```
+
+The plot combines patch size, predictor variation, final stability, and
+connectivity; crosses mark fragmentation at `strict_k`. Replace the
+example thresholds after inspecting the dataset and the scale of `X`, then set
+cells in excluded patches to `NA` in the table as shown above.
+
+Subsetting the `patches` table to the retained patches also drops the
+polygons of the excluded patches from `patch_polys`, since the table
+annotates them.
+
+```{r patch-polys}
+table(sd, "patches") <- patches[, keep]
+polys <- st_as_sf(data(shapes(sd)$patch_polys))
+head(polys)
+```
+
+Overlay the retained patch boundaries on the per-cell map of $X$ to check
+visually that patches trace coherent regions of the exposure variable rather
+than cutting across it.
+
+```{r patch-map}
+sce <- table(sd)
+cells <- st_as_sf(data(shapes(sd)$shape1))
+cells$distance_use <- ifelse(
+  sce$celltype == "Cancer.cells",
+  sce$distance,
+  NA
+)[match(cells$cell_id, colnames(sce))]
+
+ggplot() +
+  geom_sf(data = cells, aes(color = distance_use), size = 0.5) +
+  geom_sf(data = polys, fill = NA, color = "black", linewidth = 0.3) +
+  scale_color_viridis_c() +
+  theme_minimal() +
+  labs(
+    title = "Distance to nearest Fibroblast",
+    x = "x",
+    y = "y",
+    color = "log1p(distance, px)"
+  )
+```
+
+# Within-patch differential expression
+
+`patchDE.sd()` wraps `patchDE()` for a `SpatialData` object: it takes the
+assay named by `assay` (genes x cells) from the selected table, builds the
+predictor data frame from `predictor_cols` in its colData, and reads patch
+assignments from its `patch_column`; cells with a missing patch assignment are
+dropped automatically. It returns a list with `sd`, the name of the table used
+(`table`) and `de`, the output of `patchDE()`: for each predictor, the
+matrices `ests`, `ses` and `pvals` of estimates, standard errors and p-values
+(genes x patches).
+
+For raw counts, `pearson = TRUE` computes Pearson residuals separately within
+each patch and requires `tot` to name a colData column holding per-cell total
+counts. Here we instead use the `logcounts` assay, which is already normalized
+for library size (log1p of counts per 10,000), so `tot` is not needed. Adding
+`log(total)` as a covariate in `predictor_cols` gives nearly the same results
+in this dataset, so library size does not confound the distance effect. In
+other datasets, include relevant technical covariates in `predictor_cols`.
+
+```{r patch-de}
+de_result <- patchDE.sd(
+  sd = sd,
+  assay = "logcounts",
+  predictor_cols = 'distance',
+  method = "limma",
+  pearson = FALSE,
+  table = "cancer_cells"
+)
+sd <- de_result$sd
+de <- de_result$de$distance
+de$pvals[1:5, 1:5]
+```
+
+# Borrowing information across patches ($W$)
+
+`patchMetaAnalysis.sd()` derives patch-level attributes ($W$) by averaging
+the embedding named by `embedding_name` (default `"Z"`, taken from the
+reducedDims of the table) within each patch, then borrows information across
+patches with similar $W$ by running `patchMetaAnalysis()` on the per-patch
+fits produced by `patchDE.sd()`, using the same table as `patchDE.sd()`,
+whose name its output records. Set `summarize_subgroups = TRUE` to also summarize
+effects within subgroups of patches, optionally annotated with
+`cellmeta_cols` taken from the colData of the table. It returns a list with
+the meta-analysis results (`meta`, with `ests`, `ses`, `pvals` and
+`subgroups` for each predictor), the patch attributes `W` and the subgroup
+summary (`subgroups_summary`).
+
+```{r patch-meta}
+meta_result <- patchMetaAnalysis.sd(
+  de_result,
+  summarize_subgroups = TRUE,
+  cellmeta_cols = "distance"
+)
+meta <- meta_result$meta$distance
+names(meta_result)
+```
+
+
+
+# Result summaries and spatial validation
+
+Rank genes using a criterion chosen in advance. The example below uses the
+fraction of patches with an absolute posterior Z-score above 2. Effect sizes,
+posterior p-values, subgroup membership, and biological relevance should also
+be considered; very small p-values alone are not sufficient.
+
+The posterior Z-scores are not independent across patches: the meta-analysis
+borrows strongly from patches with similar $W$, so posterior estimates vary much
+less across patches than the per-patch estimates. A gene with $|Z| > 2$ in most
+patches therefore has a strong shared effect; it has not necessarily been seen
+independently in most patches. The summary also reports the same fraction for
+the per-patch fits from `patchDE.sd()` (`raw_recurrent`), which is close to the
+5% expected under no effect for most genes, and the mean posterior effect
+(`mean_effect`, change in log expression per unit of log1p distance).
+
+Segmentation errors in imaging-based data can assign transcripts from a
+neighboring cell to the response cell. Cancer cells next to fibroblasts can then
+appear to express fibroblast genes (e.g. *VIM*, *SPARC*, *COL1A1*), which
+produces a spurious negative association with distance. We flag genes that are
+much more expressed in fibroblasts than in cancer cells (`fib_lfc`, difference
+in mean logcounts) and exclude them from the top genes.
+
+```{r result-summary}
+z_score <- meta$ests / meta$ses
+z_raw <- de$ests / de$ses
+
+# CHANGE the reference population and threshold for other designs.
+sce_all <- table(sd)
+fib_lfc <- rowMeans(assay(sce_all, "logcounts")[, sce_all$celltype == "Fibroblast"]) -
+  rowMeans(assay(sce_all, "logcounts")[, sce_all$celltype == "Cancer.cells"])
+max_fib_lfc <- 1
+
+gene_summary <- data.frame(
+  gene = rownames(z_score),
+  recurrent = rowMeans(abs(z_score) > 2, na.rm = TRUE),
+  positive = rowMeans(z_score > 2, na.rm = TRUE),
+  negative = rowMeans(z_score < -2, na.rm = TRUE),
+  raw_recurrent = rowMeans(abs(z_raw) > 2, na.rm = TRUE),
+  mean_effect = rowMeans(meta$ests, na.rm = TRUE),
+  fib_lfc = fib_lfc[rownames(z_score)]
+)
+gene_summary$possible_spillover <- gene_summary$fib_lfc > max_fib_lfc
+gene_summary <- gene_summary[
+  order(gene_summary$recurrent, decreasing = TRUE),
+]
+
+# Top-ranked genes flagged as possible fibroblast spillover
+head(gene_summary[gene_summary$possible_spillover, ], 10)
+
+top_genes <- head(gene_summary$gene[!gene_summary$possible_spillover], 50)
+head(gene_summary[gene_summary$gene %in% top_genes, ], 20)
+
+heatmap(
+  z_score[top_genes, , drop = FALSE],
+  scale = "none"
+)
+```
+
+
+Project representative effects back onto the tissue. Confirm that
+their direction agrees with the predictor and is not driven by an unmodeled
+sample, anatomical compartment, low-quality region, or segmentation artifact.
+Showing the per-patch Z-scores next to the posterior ones shows how much of
+the map comes from each patch's own data and how much from borrowing across
+patches.
+
+```{r spatial-validation, fig.width = 10, fig.height = 5}
+gene <- top_genes[1]
+patch_ids <- as.character(polys$patch)
+poly_gene <- rbind(
+  transform(polys, z = z_raw[gene, patch_ids], fit = "Per-patch fit"),
+  transform(polys, z = z_score[gene, patch_ids], fit = "Posterior (meta-analysis)")
+)
+
+ggplot(poly_gene) +
+  geom_sf(aes(fill = z), color = "grey30", linewidth = 0.2) +
+  facet_wrap(~fit) +
+  scale_fill_gradient2(
+    low = "blue", mid = "white", high = "red", midpoint = 0
+  ) +
+  theme_minimal() +
+  labs(title = gene, fill = "Z-score")
+
+```
