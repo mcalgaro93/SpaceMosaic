@@ -94,11 +94,11 @@ sd <- getPatches.sd(
   X = "distance_to_fibroblast",
   npatches = 50
 )
-sd <- patchDE.sd(sd,
+de_result <- patchDE.sd(sd,
   predictor_cols = "distance_to_fibroblast",
   return_residuals = TRUE
 )
-local <- getMoranLocal.sd(sd, inference_method = "ols",
+local <- getMoranLocal.sd(de_result$sd, inference_method = "ols",
   predictor_cols = "distance_to_fibroblast", verbose = FALSE)
 head(local)
 \dontshow{\}) # examplesIf}
