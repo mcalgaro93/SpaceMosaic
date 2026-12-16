@@ -64,8 +64,9 @@ shapes element, `patch_polys`, and creates a patch table, `patches`, that
 annotates them with one column per patch. `patchDE.sd()`,
 `patchMetaAnalysis.sd()` and `getMoranGlobal.sd()` return their results as
 their `.spe` counterparts do: `patchDE.sd()` returns a list with the DE
-results (`de`) and `sd`, which gets a `"residuals"` assay in the cell table
-when `return_residuals = TRUE`; `patchMetaAnalysis.sd()` takes that list and
+results (`de`), `sd`, which gets a `"residuals"` assay in the cell table when
+`return_residuals = TRUE`, and the name of the table used (`table`);
+`patchMetaAnalysis.sd()` takes that list and
 returns the meta-analysis results (`meta`), $W$ and, optionally, the subgroup
 summary; and `getMoranGlobal.sd()` returns a data frame.
 
@@ -313,9 +314,10 @@ ggplot() +
 assay named by `assay` (genes x cells) from the selected table, builds the
 predictor data frame from `predictor_cols` in its colData, and reads patch
 assignments from its `patch_column`; cells with a missing patch assignment are
-dropped automatically. It returns a list with `sd` and `de`, the output of
-`patchDE()`: for each predictor, the matrices `ests`, `ses` and `pvals` of
-estimates, standard errors and p-values (genes x patches).
+dropped automatically. It returns a list with `sd`, the name of the table used
+(`table`) and `de`, the output of `patchDE()`: for each predictor, the
+matrices `ests`, `ses` and `pvals` of estimates, standard errors and p-values
+(genes x patches).
 
 For raw counts, `pearson = TRUE` computes Pearson residuals separately within
 each patch and requires `tot` to name a colData column holding per-cell total
@@ -345,8 +347,8 @@ de$pvals[1:5, 1:5]
 the embedding named by `embedding_name` (default `"Z"`, taken from the
 reducedDims of the table) within each patch, then borrows information across
 patches with similar $W$ by running `patchMetaAnalysis()` on the per-patch
-fits produced by `patchDE.sd()`. Its `table` argument must name the table
-`patchDE.sd()` was run on. Set `summarize_subgroups = TRUE` to also summarize
+fits produced by `patchDE.sd()`, using the same table as `patchDE.sd()`,
+whose name its output records. Set `summarize_subgroups = TRUE` to also summarize
 effects within subgroups of patches, optionally annotated with
 `cellmeta_cols` taken from the colData of the table. It returns a list with
 the meta-analysis results (`meta`, with `ests`, `ses`, `pvals` and
@@ -357,8 +359,7 @@ summary (`subgroups_summary`).
 meta_result <- patchMetaAnalysis.sd(
   de_result,
   summarize_subgroups = TRUE,
-  cellmeta_cols = "distance",
-  table = "cancer_cells"
+  cellmeta_cols = "distance"
 )
 meta <- meta_result$meta$distance
 names(meta_result)

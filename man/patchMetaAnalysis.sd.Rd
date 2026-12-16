@@ -10,7 +10,7 @@ patchMetaAnalysis.sd(
   patch_column = "patch",
   summarize_subgroups = FALSE,
   cellmeta_cols = NULL,
-  table = 1
+  table = NULL
 )
 }
 \arguments{
@@ -37,7 +37,9 @@ as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 Default NULL.}
 
 \item{table}{Name or index of the table in \code{tables(sd)} that
-\code{patchDE.sd()} was run on. Default \code{1} (the first table).}
+\code{patchDE.sd()} was run on. Default \code{NULL} uses the table
+recorded in \code{patchDE_result$table}; set it only if that table has
+been renamed since.}
 }
 \value{
 A named list:

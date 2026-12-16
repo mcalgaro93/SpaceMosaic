@@ -726,6 +726,8 @@ getPatches.sd <- function(sd, X, npatches,
 #'       \code{return_residuals = TRUE}, \code{tables(sd)[[table]]} includes a
 #'       new \code{residual_assay} assay (genes by cells) holding the residual
 #'       matrix from \code{patchDE()}; otherwise it is returned unchanged.}
+#'     \item{\code{table}}{The name of the table of \code{sd} the results were
+#'       computed from, which \code{patchMetaAnalysis.sd()} uses by default.}
 #'   }
 #'
 #' @details
@@ -789,6 +791,9 @@ patchDE.sd <- function(
     method <- match.arg(method)
 
     sce <- spatialdataR::table(sd, table)
+    # Returned for patchMetaAnalysis.sd(), so keep the name rather than an
+    # index.
+    if (is.numeric(table)) table <- spatialdataR::tableNames(sd)[table]
     # Storing the residuals below can make spatialdataR drop more geometries
     # from a shapes element it has already partly dropped (see .sdCoords()),
     # so first check that every cell has a geometry.
@@ -882,6 +887,7 @@ patchDE.sd <- function(
     }
 
     out$sd <- sd
+    out$table <- table
     out
 }
 
@@ -907,7 +913,9 @@ patchDE.sd <- function(
 #'   as cell metadata. Used only when \code{summarize_subgroups = TRUE}.
 #'   Default NULL.
 #' @param table Name or index of the table in \code{tables(sd)} that
-#'   \code{patchDE.sd()} was run on. Default \code{1} (the first table).
+#'   \code{patchDE.sd()} was run on. Default \code{NULL} uses the table
+#'   recorded in \code{patchDE_result$table}; set it only if that table has
+#'   been renamed since.
 #' @inheritParams patchMetaAnalysis.spe
 #'
 #' @return A named list:
@@ -965,20 +973,26 @@ patchMetaAnalysis.sd <- function(
     patch_column = "patch",
     summarize_subgroups = FALSE,
     cellmeta_cols = NULL,
-    table = 1
+    table = NULL
 ) {
 
     if (!is.list(patchDE_result) ||
-        !all(c("de", "sd") %in% names(patchDE_result))) {
+        !all(c("de", "sd", "table") %in% names(patchDE_result))) {
         stop(
-            "`patchDE_result` must be a list with `de` and `sd` elements, ",
-            "as returned by `patchDE.sd()`."
+            "`patchDE_result` must be a list with `de`, `sd` and `table` ",
+            "elements, as returned by `patchDE.sd()`."
         )
     }
 
     .require_spatialdataR()
     sd <- patchDE_result$sd
     .check_sd(sd)
+    # The table patchDE.sd() was run on, unless set explicitly.
+    if (is.null(table)) table <- patchDE_result$table
+    if (!(is.numeric(table) || table %in% spatialdataR::tableNames(sd))) {
+        stop("`sd` has no table '", table, "', which patchDE.sd() was run ",
+             "on; set `table` if it was renamed.")
+    }
     sce <- spatialdataR::table(sd, table)
     de_res <- patchDE_result$de
 

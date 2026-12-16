@@ -384,7 +384,8 @@ test_that("patchDE.sd matches patchDE.spe", {
     return_residuals = TRUE, verbose = FALSE
   )
 
-  expect_identical(names(result), c("de", "sd"))
+  expect_identical(names(result), c("de", "sd", "table"))
+  expect_identical(result$table, "table")
   expect_equal(result$de, expected$de)
   expect_s4_class(result$sd, "SpatialData")
   # No results tables are added; the patch table is left untouched.
@@ -720,19 +721,50 @@ test_that("the `table` argument selects which table is used and modified", {
   expect_identical(sd_table(by_index, "table2")$patch, expected$patch)
   expect_null(sd_table(by_name, "table")$patch)
 
-  # patchDE.sd and patchMetaAnalysis.sd use the selected table.
+  # patchDE.sd returns the name of the table it used (also when given an
+  # index), and patchMetaAnalysis.sd uses that table by default.
   de_sd <- patchDE.sd(
-    by_name, predictor_cols = "distance_to_fibroblast", table = "table2",
+    by_name, predictor_cols = "distance_to_fibroblast", table = 2,
     verbose = FALSE
   )
   de_spe <- patchDE.spe(
     expected, predictor_cols = "distance_to_fibroblast", verbose = FALSE
   )
+  expect_identical(de_sd$table, "table2")
   expect_equal(de_sd$de, de_spe$de)
+  expected_meta <- patchMetaAnalysis.spe(de_spe, embedding_name = "Z")
+  expect_equal(patchMetaAnalysis.sd(de_sd, embedding_name = "Z"),
+               expected_meta)
+
+  # A renamed table must be given explicitly.
+  renamed <- de_sd
+  spatialdataR::tableNames(renamed$sd)[2] <- "cancer"
+  expect_error(patchMetaAnalysis.sd(renamed, embedding_name = "Z"),
+               "no table 'table2'.*set `table`")
   expect_equal(
-    patchMetaAnalysis.sd(de_sd, embedding_name = "Z", table = "table2"),
-    patchMetaAnalysis.spe(de_spe, embedding_name = "Z")
+    patchMetaAnalysis.sd(renamed, embedding_name = "Z", table = "cancer"),
+    expected_meta
   )
+})
+
+test_that("patchMetaAnalysis.sd uses the table patchDE.sd ran on, not the first one", {
+  # Both tables have patch assignments with the same IDs: the subset keeps
+  # the patch column of the full table.
+  set.seed(5)
+  sd_p <- getPatches.sd(sd, X = "distance_to_fibroblast", npatches = 3,
+                        n_iters = 3, verbose = FALSE)
+  keep <- sd_table(sd_p)$celltype == "Cancer.cells"
+  sd_p <- addSubset.sd(sd_p, sd_table(sd_p)[, keep], table = "cancer",
+                       shape = "cancer_shape")
+  spe_sub <- spe[, keep]
+  spe_sub$patch <- sd_table(sd_p, "cancer")$patch
+
+  de_sd <- patchDE.sd(sd_p, predictor_cols = "distance_to_fibroblast",
+                      table = "cancer", verbose = FALSE)
+  de_spe <- patchDE.spe(spe_sub, predictor_cols = "distance_to_fibroblast",
+                        verbose = FALSE)
+  expect_equal(patchMetaAnalysis.sd(de_sd, embedding_name = "Z"),
+               patchMetaAnalysis.spe(de_spe, embedding_name = "Z"))
 })
 
 test_that(".sd wrappers give informative errors on invalid input", {
@@ -751,13 +783,13 @@ test_that(".sd wrappers give informative errors on invalid input", {
   expect_error(patchDE.sd(sd, predictor_cols = "distance_to_fibroblast",
                           patch_column = "nope"),
                "not found in colData")
-  expect_error(patchMetaAnalysis.sd(list(de = list())),
-               "must be a list with `de` and `sd` elements")
-  expect_error(patchMetaAnalysis.sd(with_patch(rep("1", ncol(spe)))$sd),
-               "must be a list with `de` and `sd` elements")
-  expect_error(patchMetaAnalysis.sd(list(de = list(), sd = spe)),
-               "must be a SpatialData object")
   expect_error(patchMetaAnalysis.sd(list(de = list(), sd = sd)),
+               "must be a list with `de`, `sd` and `table` elements")
+  expect_error(patchMetaAnalysis.sd(with_patch(rep("1", ncol(spe)))$sd),
+               "must be a list with `de`, `sd` and `table` elements")
+  expect_error(patchMetaAnalysis.sd(list(de = list(), sd = spe, table = 1)),
+               "must be a SpatialData object")
+  expect_error(patchMetaAnalysis.sd(list(de = list(), sd = sd, table = 1)),
                "must be a named list")
   expect_error(getMoranGlobal.sd(sd), "not found in assay names")
 })

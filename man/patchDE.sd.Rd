@@ -81,6 +81,8 @@ residual mean squared errors when \code{resid_mse = TRUE}.}
 \code{return_residuals = TRUE}, \code{tables(sd)[[table]]} includes a
 new \code{residual_assay} assay (genes by cells) holding the residual
 matrix from \code{patchDE()}; otherwise it is returned unchanged.}
+\item{\code{table}}{The name of the table of \code{sd} the results were
+computed from, which \code{patchMetaAnalysis.sd()} uses by default.}
 }
 }
 \description{
